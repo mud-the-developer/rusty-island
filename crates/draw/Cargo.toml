@@ -1,0 +1,14 @@
+[package]
+name = "island-draw"
+description = "rusty-island's software renderer: the same pixels on Windows and Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+island-core.workspace = true
+tiny-skia.workspace = true
+ab_glyph.workspace = true
+memmap2.workspace = true

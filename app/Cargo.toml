@@ -1,0 +1,13 @@
+[package]
+name = "rusty-island"
+description = "A Dynamic Island and control center for Windows and niri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+island-core.workspace = true
+island-draw.workspace = true
+island-platform.workspace = true

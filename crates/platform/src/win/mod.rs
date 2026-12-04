@@ -1,0 +1,415 @@
+//! The Windows backend: one per-pixel-alpha layered window (transparent pixels let clicks through), frames paced by
+//! DwmFlush only while the pill moves, and a worker thread that reads the desktop every half second.
+
+mod desk;
+
+use crate::Island;
+use island_core::{
+    Snapshot,
+    island::{AppEvent, Effect},
+};
+use std::{
+    cell::RefCell,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Graphics::{
+        Dwm::DwmFlush,
+        Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+            GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC, SelectObject,
+        },
+    },
+    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext},
+        Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW,
+            PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+            ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+            WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        },
+    },
+};
+
+const FRAME: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3; // in windows-sys' Controls feature, which nothing else here needs
+const SNAPSHOT: u32 = WM_APP + 2;
+const TICK: usize = 1;
+const DEMO: usize = 2;
+
+/// The system's language tag ("ko-KR").
+#[must_use]
+pub fn locale() -> String {
+    let mut buf = [0u16; 85];
+    let n = unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(buf.as_mut_ptr(), 85) };
+    String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize])
+}
+
+/// False when another rusty-island runs in this session.
+#[must_use]
+pub fn single_instance() -> bool {
+    let name = desk::wide("Local\\rusty-island");
+    let h = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    !h.is_null() && unsafe { GetLastError() } != 183 // ERROR_ALREADY_EXISTS; the handle lives as long as the process
+}
+
+/// `%APPDATA%\rusty-island`.
+#[must_use]
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("rusty-island"))
+}
+
+struct App {
+    hwnd: HWND,
+    island: Island,
+    hovered: bool,
+    last_frame: Option<Instant>,
+    start: Instant,
+    last: Snapshot,
+    demo: bool,
+    dc: HDC,
+    bmp: HBITMAP,
+    bits: *mut u8,
+    bmp_size: (u32, u32),
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+static WND: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ANIMATING: AtomicBool = AtomicBool::new(false);
+static POSTED: AtomicBool = AtomicBool::new(false);
+static PACER: OnceLock<std::thread::Thread> = OnceLock::new();
+
+/// Runs the island until the window closes. `demo` shows a made-up notification now and then (for screenshots).
+pub fn run(island: Island, demo: bool) {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let class = desk::wide("rusty_island");
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: hinst,
+        lpszClassName: class.as_ptr(),
+        hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
+        ..unsafe { std::mem::zeroed() }
+    };
+    unsafe { RegisterClassW(&wc) };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return;
+    }
+    WND.store(hwnd, Relaxed);
+    let mut island = island;
+    island.set_scale(unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0);
+    let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+    APP.with_borrow_mut(|a| {
+        *a = Some(App {
+            hwnd,
+            island,
+            hovered: false,
+            last_frame: None,
+            start: Instant::now(),
+            last: Snapshot::default(),
+            demo,
+            dc,
+            bmp: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            bmp_size: (0, 0),
+        });
+    });
+    with(|a| {
+        a.island.frame(16.0);
+        a.present();
+    });
+    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    spawn_pacer();
+    spawn_reader(hwnd as usize);
+    if demo {
+        unsafe { SetTimer(hwnd, DEMO, 2_500, None) };
+    }
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+/// Wakes the frame thread: it posts FRAME after each DWM composition while the pill moves.
+fn animate() {
+    if !ANIMATING.swap(true, Relaxed)
+        && let Some(t) = PACER.get()
+    {
+        t.unpark();
+    }
+}
+
+fn spawn_pacer() {
+    let t = std::thread::spawn(|| {
+        loop {
+            if !ANIMATING.load(Relaxed) {
+                std::thread::park();
+                continue;
+            }
+            if unsafe { DwmFlush() } < 0 {
+                std::thread::sleep(Duration::from_millis(13));
+            }
+            if !POSTED.swap(true, Relaxed) {
+                unsafe { PostMessageW(WND.load(Relaxed), FRAME, 0, 0) };
+            }
+        }
+    });
+    let _ = PACER.set(t.thread().clone());
+}
+
+fn spawn_reader(hwnd: usize) {
+    std::thread::spawn(move || {
+        desk::com();
+        let mut r = desk::Reader::new(hwnd as HWND);
+        let mut last: Option<Snapshot> = None;
+        loop {
+            let s = r.read();
+            if last.as_ref() != Some(&s) {
+                last = Some(s.clone());
+                let ptr = Box::into_raw(Box::new(s));
+                if unsafe { PostMessageW(hwnd as HWND, SNAPSHOT, 0, ptr as LPARAM) } == 0 {
+                    drop(unsafe { Box::from_raw(ptr) });
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
+impl App {
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn event(&mut self, e: AppEvent) {
+        let effects = self.island.event(e);
+        for fx in effects {
+            run_effect(fx, self.island.config.island.dismiss_shown.unwrap_or(false));
+        }
+        if self.island.waiting() {
+            unsafe { SetTimer(self.hwnd, TICK, 200, None) };
+        } else {
+            unsafe { KillTimer(self.hwnd, TICK) };
+        }
+        animate();
+    }
+
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let dt = self.last_frame.map_or(16.0, |t| (now - t).as_secs_f32() * 1000.0).min(50.0);
+        self.last_frame = Some(now);
+        let moving = self.island.frame(dt);
+        self.present();
+        if !moving {
+            ANIMATING.store(false, Relaxed);
+            self.last_frame = None;
+        }
+    }
+
+    /// Copies the frame (RGBA) into the DIB (BGRA) and hands it to the window at the top centre of the primary screen.
+    fn present(&mut self) {
+        let (w, h) = self.island.size();
+        if self.bmp_size != (w, h) {
+            if !self.bmp.is_null() {
+                unsafe { DeleteObject(self.bmp) };
+            }
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..unsafe { std::mem::zeroed() }
+                },
+                ..unsafe { std::mem::zeroed() }
+            };
+            let mut bits = std::ptr::null_mut();
+            self.bmp = unsafe { CreateDIBSection(std::ptr::null_mut(), &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0) };
+            self.bits = bits.cast();
+            self.bmp_size = (w, h);
+            unsafe { SelectObject(self.dc, self.bmp) };
+        }
+        if self.bits.is_null() {
+            return;
+        }
+        let src = self.island.pixels();
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, src.len()) };
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+        let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            ..unsafe { std::mem::zeroed() }
+        };
+        unsafe { GetMonitorInfoW(mon, &mut mi) };
+        let r = mi.rcMonitor;
+        let top = (self.island.config.island.top.max(0) as f32 * self.island.scale()).round() as i32;
+        let pos = POINT { x: r.left + (r.right - r.left - w as i32) / 2, y: r.top + top };
+        let size = SIZE { cx: w as i32, cy: h as i32 };
+        let origin = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+        let screen = unsafe { GetDC(std::ptr::null_mut()) };
+        unsafe {
+            UpdateLayeredWindow(self.hwnd, screen, &pos, &size, self.dc, &origin, 0, &blend, ULW_ALPHA);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+}
+
+fn run_effect(fx: Effect, dismiss_shown: bool) {
+    match fx {
+        Effect::DismissNotification { id, delay_ms, auto } => {
+            let remove = !auto || dismiss_shown;
+            std::thread::spawn(move || {
+                desk::com();
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                desk::shown(id, remove);
+            });
+        }
+        Effect::MediaToggle => {
+            std::thread::spawn(|| {
+                desk::com();
+                desk::media_toggle();
+            });
+        }
+        Effect::WorkspaceUp => desk::switch_desktop(false),
+        Effect::WorkspaceDown => desk::switch_desktop(true),
+        // the control center (palette) arrives in milestone 2
+        Effect::OpenControlCenter => {}
+    }
+}
+
+fn lo(l: LPARAM) -> f32 {
+    f32::from(l as u16 as i16)
+}
+
+fn hi(l: LPARAM) -> f32 {
+    f32::from((l >> 16) as u16 as i16)
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = match msg {
+        FRAME => {
+            POSTED.store(false, Relaxed);
+            with(App::frame)
+        }
+        SNAPSHOT => {
+            let s = *unsafe { Box::from_raw(lp as *mut Snapshot) };
+            with(|a| {
+                a.last = s.clone();
+                let now_ms = a.now();
+                a.event(AppEvent::SnapshotUpdated { snapshot: s, now_ms });
+                // stay above the other topmost bars (WinRust's menu bar, the taskbar)
+                unsafe { SetWindowPos(a.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+            })
+        }
+        WM_MOUSEMOVE => with(|a| {
+            let on = a.island.hit(lo(lp), hi(lp));
+            if on && !a.hovered {
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                unsafe { TrackMouseEvent(&mut t) };
+            }
+            if on != a.hovered {
+                a.hovered = on;
+                a.event(AppEvent::HoverChanged(on));
+            }
+        }),
+        WM_MOUSELEAVE => with(|a| {
+            if a.hovered {
+                a.hovered = false;
+                a.event(AppEvent::HoverChanged(false));
+            }
+        }),
+        WM_LBUTTONUP => with(|a| {
+            let now_ms = a.now();
+            a.event(AppEvent::PrimaryClick { now_ms });
+        }),
+        WM_RBUTTONUP => with(|a| {
+            let now_ms = a.now();
+            a.event(AppEvent::SecondaryClick { now_ms });
+        }),
+        WM_MOUSEWHEEL => with(|a| {
+            let now_ms = a.now();
+            let up = (wp >> 16) as u16 as i16 > 0;
+            a.event(if up { AppEvent::ScrollUp { now_ms } } else { AppEvent::ScrollDown { now_ms } });
+        }),
+        WM_TIMER if wp == TICK => with(|a| {
+            let now_ms = a.now();
+            a.event(AppEvent::Tick { now_ms });
+        }),
+        WM_TIMER if wp == DEMO => with(|a| {
+            unsafe { SetTimer(hwnd, DEMO, 12_000, None) };
+            if a.demo {
+                let mut s = a.last.clone();
+                let n = a.now() / 1000;
+                s.notification =
+                    Some(island_core::Note { id: n, app: "rusty-island".into(), text: format!("데모 알림 — demo notification {n}"), count: 1 });
+                let now_ms = a.now();
+                a.event(AppEvent::SnapshotUpdated { snapshot: s, now_ms });
+            }
+        }),
+        WM_DPICHANGED | WM_DISPLAYCHANGE => with(|a| {
+            a.island.set_scale(unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0);
+            a.island.frame(16.0);
+            a.present();
+        }),
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            Some(())
+        }
+        _ => None,
+    };
+    if handled.is_some() {
+        return 0;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}

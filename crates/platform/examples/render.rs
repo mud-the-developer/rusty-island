@@ -1,0 +1,77 @@
+//! Draws the island's states to BMP files with the real fonts, to look at without a desktop:
+//! `cargo run -p island-platform --example render -- <out dir> [scale]`.
+
+use island_core::{Media, Note, Snapshot, config::Config, i18n::Lang, island::AppEvent};
+use island_draw::Fonts;
+use island_platform::{Island, default_fonts};
+
+fn bmp(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
+    let mut out = Vec::with_capacity(54 + rgba.len());
+    let size = 54 + rgba.len() as u32;
+    out.extend_from_slice(b"BM");
+    for v in [size, 0, 54, 40] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    for v in [0u32, rgba.len() as u32, 2835, 2835, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // over a grey "menu bar" so the edges show
+    for p in rgba.as_chunks::<4>().0 {
+        let a = u32::from(p[3]);
+        let bg = 70 * (255 - a) / 255;
+        out.extend_from_slice(&[(u32::from(p[2]) + bg) as u8, (u32::from(p[1]) + bg) as u8, (u32::from(p[0]) + bg) as u8, 255]);
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let dir = std::path::PathBuf::from(args.next().unwrap_or_else(|| ".".into()));
+    let scale: f32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    let (r, b) = default_fonts();
+    let shots: Vec<(&str, Lang, Snapshot, bool)> = vec![
+        ("compact", Lang::Ko, Snapshot { app: "Windows Terminal".into(), workspaces: vec!["1".into(), "2".into(), "3".into()], ..Snapshot::default() }, false),
+        (
+            "media",
+            Lang::Ko,
+            Snapshot {
+                app: "Spotify".into(),
+                title: "".into(),
+                media: Some(Media { title: "밤양갱".into(), artist: "비비 (BIBI)".into(), playing: true }),
+                workspaces: vec!["1".into(), "2".into(), "3".into()],
+                active_workspace: 1,
+                ..Snapshot::default()
+            },
+            true,
+        ),
+        (
+            "note",
+            Lang::En,
+            Snapshot {
+                app: "Code".into(),
+                title: "main.rs — rusty-island".into(),
+                notification: Some(Note { id: 9, app: "Claude Code".into(), text: "✅ cargo test finished in 2m05s — all 25 passed".into(), count: 2 }),
+                workspaces: vec!["1".into(), "2".into()],
+                ..Snapshot::default()
+            },
+            false,
+        ),
+    ];
+    for (name, lang, snapshot, hover) in shots {
+        let mut island = Island::new(Config::default(), lang, Fonts::new(&r, &b), scale);
+        island.event(AppEvent::SnapshotUpdated { snapshot, now_ms: 1 });
+        if hover {
+            island.event(AppEvent::HoverChanged(true));
+        }
+        let mut n = 0;
+        while island.frame(16.0) && n < 500 {
+            n += 1;
+        }
+        let (w, h) = island.size();
+        bmp(&dir.join(format!("{name}.bmp")), w, h, island.pixels());
+    }
+}

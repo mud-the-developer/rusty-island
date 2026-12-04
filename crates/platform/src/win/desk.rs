@@ -1,0 +1,276 @@
+//! What the island shows, read from Windows every half second in a worker thread: the front app, the media session,
+//! notifications that came since start, and the virtual desktops. Plus the actions that change them.
+//!
+//! The notification and media calls follow WinRust's topbar (`notif.rs`, `quick.rs`; MIT / Apache-2.0).
+
+use island_core::{Media, Note, Snapshot};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
+use windows::{
+    Media::Control::{
+        GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    },
+    UI::Notifications::{
+        KnownNotificationBindings, Management::UserNotificationListener, Management::UserNotificationListenerAccessStatus, NotificationKinds, UserNotification,
+    },
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HWND},
+    Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
+    System::{
+        Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW},
+        Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+    },
+    UI::{
+        Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LEFT, VK_LWIN, VK_RIGHT,
+        },
+        WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId},
+    },
+};
+
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn from_wide(b: &[u16]) -> String {
+    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf16_lossy(&b[..n])
+}
+
+pub(crate) fn com() {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+}
+
+/// The reader's memory between looks.
+pub struct Reader {
+    own: HWND,
+    names: HashMap<String, String>,
+    last_app: (String, String),
+    /// Notification ids that were there at start, or that the island has shown: not news.
+    old: Option<HashSet<u32>>,
+}
+
+/// Notifications the island showed and Windows keeps (`dismiss_shown` off): not shown again.
+static SHOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+impl Reader {
+    #[must_use]
+    pub fn new(own: HWND) -> Self {
+        Self { own, names: HashMap::new(), last_app: Default::default(), old: None }
+    }
+
+    pub fn read(&mut self) -> Snapshot {
+        let (app, title) = self.front();
+        let (workspaces, active_workspace) = desktops();
+        Snapshot { app, title, media: media(), notification: self.notification(), workspaces, active_workspace }
+    }
+
+    /// The front window's app and title. Shell surfaces (the taskbar, WinRust's bars, this island) keep the last one.
+    fn front(&mut self) -> (String, String) {
+        let w = unsafe { GetForegroundWindow() };
+        if w.is_null() || w == self.own {
+            return self.last_app.clone();
+        }
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetClassNameW(w, buf.as_mut_ptr(), 256) }.max(0) as usize;
+        let class = from_wide(&buf[..n]);
+        if matches!(class.as_str(), "Progman" | "WorkerW") {
+            self.last_app = Default::default();
+            return self.last_app.clone();
+        }
+        if class.starts_with("Shell_") || class.starts_with("topbar") || class == "Windows.UI.Core.CoreWindow" || class == "XamlExplorerHostIslandWindow" {
+            return self.last_app.clone();
+        }
+        let mut tb = [0u16; 512];
+        let n = unsafe { GetWindowTextW(w, tb.as_mut_ptr(), 512) }.max(0) as usize;
+        let title = from_wide(&tb[..n]);
+        let path = exe(w);
+        let app = if path.to_ascii_lowercase().ends_with("applicationframehost.exe") {
+            title.clone() // a Store app inside its frame: the frame's title is the app's name
+        } else {
+            self.names.entry(path.clone()).or_insert_with(|| app_name(&path)).clone()
+        };
+        self.last_app = (app, title);
+        self.last_app.clone()
+    }
+
+    /// The newest notification that came since start and is not shown yet, with how many such are waiting.
+    fn notification(&mut self) -> Option<Note> {
+        let list = notes()?;
+        let shown = SHOWN.lock().unwrap().clone();
+        let old = self.old.get_or_insert_with(|| list.iter().map(|n| n.0).collect());
+        old.extend(shown);
+        let new: Vec<_> = list.iter().filter(|n| !old.contains(&n.0)).collect();
+        let (id, app, text) = new.first()?;
+        Some(Note { id: u64::from(*id), app: app.clone(), text: text.clone(), count: new.len() })
+    }
+}
+
+/// The process image of the window's owner.
+fn exe(w: HWND) -> String {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(w, &mut pid) };
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) } != 0;
+    unsafe { CloseHandle(h) };
+    if ok { String::from_utf16_lossy(&buf[..len as usize]) } else { String::new() }
+}
+
+/// The program's FileDescription ("Firefox", "Windows Terminal"), or its file name without ".exe".
+fn app_name(path: &str) -> String {
+    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    description(path).filter(|d| !d.trim().is_empty() && d.chars().count() <= 40).unwrap_or(stem)
+}
+
+fn description(path: &str) -> Option<String> {
+    let p = wide(path);
+    let size = unsafe { GetFileVersionInfoSizeW(p.as_ptr(), std::ptr::null_mut()) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(p.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let query = |q: &str| -> Option<(*const u8, u32)> {
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0;
+        let q = wide(q);
+        (unsafe { VerQueryValueW(data.as_ptr().cast(), q.as_ptr(), &mut ptr, &mut len) } != 0 && len > 0).then_some((ptr as *const u8, len))
+    };
+    let (t, tl) = query("\\VarFileInfo\\Translation")?;
+    let pairs: Vec<(u16, u16)> = (0..(tl as usize / 4)).map(|i| unsafe { (*(t as *const u16).add(i * 2), *(t as *const u16).add(i * 2 + 1)) }).collect();
+    pairs.into_iter().chain([(0x0409, 0x04b0)]).find_map(|(lang, cp)| {
+        let (s, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"))?;
+        let chars = unsafe { std::slice::from_raw_parts(s as *const u16, len as usize) };
+        Some(from_wide(chars).trim().to_string())
+    })
+}
+
+fn session() -> Option<Session> {
+    Manager::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
+}
+
+fn media() -> Option<Media> {
+    let s = session()?;
+    let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == Status::Playing);
+    let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+    let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+    (!title.is_empty() || !artist.is_empty()).then_some(Media { title, artist, playing })
+}
+
+pub fn media_toggle() {
+    if let Some(s) = session() {
+        let _ = s.TryTogglePlayPauseAsync().and_then(|a| a.join());
+    }
+}
+
+fn note(n: &UserNotification) -> windows::core::Result<(u32, String, String)> {
+    let texts = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?;
+    let parts: Vec<String> = texts.into_iter().filter_map(|t| t.Text().ok().map(|s| s.to_string())).collect();
+    let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default();
+    Ok((n.Id()?, app, island_core::text::one_line(&parts)))
+}
+
+/// Windows' toasts, newest first. None when the user has not allowed notification access.
+fn notes() -> Option<Vec<(u32, String, String)>> {
+    let l = UserNotificationListener::Current().ok()?;
+    if l.GetAccessStatus().ok()? != UserNotificationListenerAccessStatus::Allowed {
+        return None;
+    }
+    let all = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
+    let mut v: Vec<_> = all.into_iter().filter_map(|n| note(&n).ok()).collect();
+    v.reverse();
+    Some(v)
+}
+
+/// The island has shown `id`: remove it from Windows (`remove`), or only stop reporting it.
+pub fn shown(id: u64, remove: bool) {
+    let Ok(id) = u32::try_from(id) else { return };
+    SHOWN.lock().unwrap().push(id);
+    if remove && let Ok(l) = UserNotificationListener::Current() {
+        let _ = l.RemoveNotification(id);
+    }
+}
+
+const DESKTOPS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
+
+fn reg(key: &str, value: &str, kind: u32) -> Option<Vec<u8>> {
+    let (k, v) = (wide(key), wide(value));
+    let mut size = 0u32;
+    let get = |buf: *mut u8, size: &mut u32| unsafe { RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), kind, std::ptr::null_mut(), buf.cast(), size) };
+    if get(std::ptr::null_mut(), &mut size) != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    (get(buf.as_mut_ptr(), &mut size) == 0).then(|| {
+        buf.truncate(size as usize);
+        buf
+    })
+}
+
+fn guid(b: &[u8]) -> String {
+    let d1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let d2 = u16::from_le_bytes([b[4], b[5]]);
+    let d3 = u16::from_le_bytes([b[6], b[7]]);
+    format!("{{{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}", b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+}
+
+/// The virtual desktops' names ("1", "2" when unnamed) and the current one's index.
+fn desktops() -> (Vec<String>, usize) {
+    let Some(ids) = reg(DESKTOPS, "VirtualDesktopIDs", RRF_RT_REG_BINARY) else { return (vec!["1".into()], 0) };
+    let current = reg(DESKTOPS, "CurrentVirtualDesktop", RRF_RT_REG_BINARY);
+    let mut active = 0;
+    let names = ids
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            if current.as_deref() == Some(&id[..]) {
+                active = i;
+            }
+            reg(&format!("{DESKTOPS}\\Desktops\\{}", guid(id)), "Name", RRF_RT_REG_SZ)
+                .map(|b| from_wide(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()))
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| (i + 1).to_string())
+        })
+        .collect::<Vec<_>>();
+    if names.is_empty() { (vec!["1".into()], 0) } else { (names, active) }
+}
+
+/// Ctrl+Win+Left/Right: Windows' own shortcut for the previous / next virtual desktop.
+pub fn switch_desktop(next: bool) {
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_EXTENDEDKEY | if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 },
+        },
+    };
+    let arrow = if next { VK_RIGHT } else { VK_LEFT };
+    let seq = [key(VK_CONTROL, false), key(VK_LWIN, false), key(arrow, false), key(arrow, true), key(VK_LWIN, true), key(VK_CONTROL, true)];
+    unsafe { SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_ids_read_like_the_registry_keys() {
+        let b = [0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0xCD, 0xAB, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(guid(&b), "{12345678-1234-ABCD-0102-030405060708}");
+    }
+}
