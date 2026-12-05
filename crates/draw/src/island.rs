@@ -71,15 +71,23 @@ pub struct IslandView<'a> {
     pub font_px: f32,
 }
 
-/// Draws the pill centred at the top of `pm` (cleared first). Returns its rectangle (x, y, w, h).
+/// How far the notch's concave shoulders reach out on each side, at 100 %.
+pub const SHOULDER: f32 = 7.0;
+
+/// Draws the notch centred at the top of `pm` (cleared first): flush with the top edge, round at the bottom, with
+/// concave shoulders that curve into the edge, so it reads as cut out of the screen over any menu bar colour.
+/// Returns its body's rectangle (x, y, w, h), shoulders not included.
 pub fn draw_island(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView) -> (f32, f32, f32, f32) {
     pm.fill(tiny_skia::Color::TRANSPARENT);
     let (w, h) = (v.w.max(1.0), v.h.max(1.0));
     let x = ((pm.width() as f32 - w) / 2.0).round();
     let y = 0.0;
-    let r = (h / 2.0).min(26.0 * v.scale);
-    if let Some(p) = rrect(x, y, w, h, r) {
+    let r = (h * 0.36).min(26.0 * v.scale).min(w / 2.0);
+    let sh = (SHOULDER * v.scale).min(h - r).max(0.0);
+    if let Some(p) = notch(x, w, h, r, sh, true) {
         fill(pm, &p, BG);
+    }
+    if let Some(p) = notch(x, w, h, r, sh, false) {
         stroke(pm, &p, EDGE, 1.0);
     }
     let span = (v.open_h - v.compact_h).max(1.0);
@@ -219,6 +227,24 @@ fn baseline(cy: f32, px: f32) -> f32 {
     cy + px * 0.32
 }
 
+/// The notch outline from the left shoulder's tip round to the right one's; `closed` adds the top edge.
+fn notch(x: f32, w: f32, h: f32, r: f32, sh: f32, closed: bool) -> Option<Path> {
+    let k = r * 0.447_715;
+    let mut b = PathBuilder::new();
+    b.move_to(x - sh, 0.0);
+    b.quad_to(x, 0.0, x, sh);
+    b.line_to(x, h - r);
+    b.cubic_to(x, h - k, x + k, h, x + r, h);
+    b.line_to(x + w - r, h);
+    b.cubic_to(x + w - k, h, x + w, h - k, x + w, h - r);
+    b.line_to(x + w, sh);
+    b.quad_to(x + w, 0.0, x + w + sh, 0.0);
+    if closed {
+        b.close();
+    }
+    b.finish()
+}
+
 fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
     let k = r * 0.447_715; // 1 - kappa: control points of a circular quarter
@@ -273,20 +299,24 @@ mod tests {
     use island_core::{Media, Note};
 
     fn view(state: &AppState, h: f32) -> IslandView<'_> {
-        IslandView { state, lang: Lang::En, w: 200.0 + (h - 24.0) * 4.0, h, compact_h: 24.0, open_h: 88.0, scale: 1.0, font_px: 13.0 }
+        IslandView { state, lang: Lang::En, w: 200.0 + (h - 28.0) * 4.0, h, compact_h: 28.0, open_h: 88.0, scale: 1.0, font_px: 13.0 }
     }
 
     #[test]
-    fn the_pill_is_centred_and_its_corners_are_clear() {
+    fn the_notch_hangs_from_the_top_edge_with_shoulders() {
         let mut pm = Pixmap::new(480, 100).unwrap();
         let mut fonts = Fonts::new(&[], &[]);
         let st = AppState::default();
-        let (x, _, w, h) = draw_island(&mut pm, &mut fonts, &view(&st, 24.0));
-        assert_eq!((x, w, h), (140.0, 200.0, 24.0));
-        let px = |x: u32, y: u32| pm.pixel(x, y).unwrap();
-        assert_eq!(px(141, 0).alpha(), 0, "rounded corner");
-        assert!(px(240, 12).alpha() > 240, "solid middle");
-        assert_eq!(px(240, 60).alpha(), 0, "below the compact pill");
+        let (x, _, w, h) = draw_island(&mut pm, &mut fonts, &view(&st, 28.0));
+        assert_eq!((x, w, h), (140.0, 200.0, 28.0));
+        let px = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
+        assert!(px(141, 0) > 240, "flat top: the corner touches the edge");
+        assert!(px(136, 0) > 100, "the shoulder reaches out along the edge");
+        assert_eq!(px(136, 6), 0, "and curves in below it");
+        assert_eq!(px(130, 0), 0, "nothing past the shoulder");
+        assert_eq!(px(141, 27), 0, "round bottom corner");
+        assert!(px(240, 14) > 240, "solid middle");
+        assert_eq!(px(240, 60), 0, "below the compact notch");
     }
 
     #[test]

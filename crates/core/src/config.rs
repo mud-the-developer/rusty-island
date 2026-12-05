@@ -15,7 +15,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Island {
-    /// Pixels (at 100 % scale) between the screen's top edge and the island. Linux: a negative value sits it over a
+    /// Pixels (at 100 % scale) between the screen's top edge and the island; 0 hangs it from the edge like a notch. Linux: a negative value sits it over a
     /// bar's reserved strip (niri-notch-rs used -49 for Waybar).
     pub top: i32,
     /// Drop a notification from the system once the island has shown it. Default: yes on Linux (mako's card is a
@@ -40,7 +40,7 @@ impl Default for Config {
 
 impl Default for Island {
     fn default() -> Self {
-        Self { top: 2, dismiss_shown: None, font_px: 13.0 }
+        Self { top: 0, dismiss_shown: None, font_px: 13.0 }
     }
 }
 

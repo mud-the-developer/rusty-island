@@ -12,8 +12,8 @@ use island_core::{
 };
 use island_draw::{FontSpec, Fonts, IslandView, Pixmap, draw_island};
 
-/// The pill's sizes at 100 % scale. The compact one fits WinRust's 28 px Mac menu bar with 2 px to spare.
-pub const COMPACT: (f32, f32) = (190.0, 24.0);
+/// The notch's sizes at 100 % scale. The compact one is as tall as WinRust's 28 px Mac menu bar.
+pub const COMPACT: (f32, f32) = (190.0, 28.0);
 pub const OPEN: (f32, f32) = (460.0, 88.0);
 
 pub struct Island {
@@ -113,7 +113,7 @@ impl Island {
 }
 
 fn canvas(scale: f32) -> Pixmap {
-    let w = (OPEN.0 * scale).ceil() as u32 + 4;
+    let w = ((OPEN.0 + 2.0 * island_draw::SHOULDER) * scale).ceil() as u32 + 4;
     let h = (OPEN.1 * scale).ceil() as u32 + 4;
     Pixmap::new(w, h).expect("a surface of a few hundred pixels")
 }
@@ -167,6 +167,26 @@ mod tests {
         i.frame(16.0);
         i.set_scale(1.5);
         assert!(!i.frame(16.0));
-        assert_eq!(i.size(), (694, 136));
+        assert_eq!(i.size(), (715, 136));
+    }
+}
+
+#[cfg(test)]
+mod back_to_compact {
+    use super::*;
+
+    #[test]
+    fn the_notch_is_drawn_again_after_closing() {
+        let mut i = Island::new(Config::default(), Lang::En, Fonts::new(&[], &[]), 1.0);
+        i.event(AppEvent::HoverChanged(true));
+        while i.frame(13.3) {}
+        i.event(AppEvent::HoverChanged(false));
+        let mut n = 0;
+        while i.frame(13.3) {
+            n += 1;
+        }
+        let w = i.size().0 as usize;
+        let alpha = i.pixels()[(14 * w + w / 2) * 4 + 3];
+        assert!(alpha > 240, "alpha {alpha} after {n} frames, rect {:?}", i.rect);
     }
 }

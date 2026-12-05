@@ -4,7 +4,7 @@
 mod island;
 mod text;
 
-pub use island::{Accent, IslandView, draw_island};
+pub use island::{Accent, IslandView, SHOULDER, draw_island};
 pub use text::{FontSpec, Fonts, Weight};
 pub use tiny_skia::Pixmap;
 

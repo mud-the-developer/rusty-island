@@ -10,7 +10,7 @@ that draws the same pixels on both systems.
 
 ## The island
 
-A black pill at the top centre of the screen (inside WinRust's Mac menu bar when that runs).
+A black notch hanging from the top centre of the screen, as tall as WinRust's Mac menu bar when that runs.
 
 | | compact | open (hover, a notification, an action) |
 |---|---|---|
@@ -36,7 +36,7 @@ Config (optional): `%APPDATA%\rusty-island\config.toml` on Windows, `~/.config/r
 ```toml
 language = "auto"        # "ko", "en"; RUSTY_ISLAND_LANGUAGE overrides it
 [island]
-top = 2                  # px from the screen's top edge at 100 % scale
+top = 0                  # px from the screen's top edge at 100 % scale (0: a notch)
 font_px = 13.0
 # dismiss_shown = false  # drop a notification from the system once shown (Linux default: yes)
 [agent]
