@@ -72,7 +72,7 @@ pub struct IslandView<'a> {
 }
 
 /// How far the notch's concave shoulders reach out on each side, at 100 %.
-pub const SHOULDER: f32 = 7.0;
+pub const SHOULDER: f32 = 9.0;
 
 /// Draws the notch centred at the top of `pm` (cleared first): flush with the top edge, round at the bottom, with
 /// concave shoulders that curve into the edge, so it reads as cut out of the screen over any menu bar colour.
@@ -82,16 +82,20 @@ pub fn draw_island(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView) -> (f32, 
     let (w, h) = (v.w.max(1.0), v.h.max(1.0));
     let x = ((pm.width() as f32 - w) / 2.0).round();
     let y = 0.0;
-    let r = (h * 0.36).min(26.0 * v.scale).min(w / 2.0);
+    let span = (v.open_h - v.compact_h).max(1.0);
+    let open = ((h - v.compact_h) / span).clamp(0.0, 1.0);
+    // tight corners while it sits in the menu bar (they meet the bar's bottom line), round ones as a card
+    let r = ((8.0 + 16.0 * open) * v.scale).min(h / 2.0).min(w / 2.0);
     let sh = (SHOULDER * v.scale).min(h - r).max(0.0);
     if let Some(p) = notch(x, w, h, r, sh, true) {
         fill(pm, &p, BG);
     }
-    if let Some(p) = notch(x, w, h, r, sh, false) {
-        stroke(pm, &p, EDGE, 1.0);
+    // the faint rim only on the open card, over windows; in the bar it read as a grey halo
+    if open > 0.0
+        && let Some(p) = notch(x, w, h, r, sh, false)
+    {
+        stroke(pm, &p, EDGE.with_alpha(open), 1.0);
     }
-    let span = (v.open_h - v.compact_h).max(1.0);
-    let open = ((h - v.compact_h) / span).clamp(0.0, 1.0);
     let compact_a = (1.0 - open * 2.5).clamp(0.0, 1.0);
     let open_a = ((open - 0.55) / 0.45).clamp(0.0, 1.0);
     if compact_a > 0.0 {
@@ -232,13 +236,14 @@ fn notch(x: f32, w: f32, h: f32, r: f32, sh: f32, closed: bool) -> Option<Path> 
     let k = r * 0.447_715;
     let mut b = PathBuilder::new();
     b.move_to(x - sh, 0.0);
-    b.quad_to(x, 0.0, x, sh);
+    let c = sh * 0.552; // circular quarters, so the shoulder meets the edge and the side without a kink
+    b.cubic_to(x - sh + c, 0.0, x, sh - c, x, sh);
     b.line_to(x, h - r);
     b.cubic_to(x, h - k, x + k, h, x + r, h);
     b.line_to(x + w - r, h);
     b.cubic_to(x + w - k, h, x + w, h - k, x + w, h - r);
     b.line_to(x + w, sh);
-    b.quad_to(x + w, 0.0, x + w + sh, 0.0);
+    b.cubic_to(x + w, sh - c, x + w + sh - c, 0.0, x + w + sh, 0.0);
     if closed {
         b.close();
     }

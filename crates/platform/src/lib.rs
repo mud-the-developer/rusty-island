@@ -167,7 +167,7 @@ mod tests {
         i.frame(16.0);
         i.set_scale(1.5);
         assert!(!i.frame(16.0));
-        assert_eq!(i.size(), (715, 136));
+        assert_eq!(i.size(), (721, 136));
     }
 }
 
