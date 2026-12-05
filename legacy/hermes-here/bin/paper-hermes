@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch Hermes for a LaTeX paper folder, confined by hermes-here to that folder.
+# Usage:
+#   cd ~/Documents/latex-papers/my-paper && paper-hermes
+#   paper-hermes my-paper    # resolves under ~/Documents/latex-papers
+
+base="${PAPER_HERMES_BASE:-$HOME/Documents/latex-papers}"
+
+if [[ "$#" -eq 1 ]]; then
+  dir="$base/$1"
+  set --
+else
+  dir="$PWD"
+fi
+
+if [[ ! -f "$dir/main.tex" ]]; then
+  echo "Not a LaTeX paper folder: $dir (missing main.tex)" >&2
+  exit 1
+fi
+
+cd "$dir"
+exec hermes-here -s latex-paper-workflow "$@"

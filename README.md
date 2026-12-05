@@ -1,9 +1,9 @@
 # rusty-island
 
 A Dynamic Island and control center for **Windows** and **Arch Linux (niri)**, in one small Rust program.
-It merges [niri-notch-rs](https://github.com/mud-the-developer/niri-notch-rs), the niri control center scripts and
-the [WinRust Mac style](https://github.com/mud-the-developer/WinRust/blob/mac-style/MAC-STYLE.md) into one codebase
-that draws the same pixels on both systems.
+It merges niri-notch-rs, the niri control center scripts and the WinRust Mac style into one codebase that draws
+the same pixels on both systems. The old projects are kept in [`legacy/`](legacy/README.md); the WinRust Mac style
+(menu bar + dock that the notch sits in) is a patch in [`integrations/winrust/`](integrations/winrust/MAC-STYLE.md).
 
 > Status: **milestone 1** — the island runs on Windows. The palette, the small tools, the Linux backend and a
 > scrolling tiler for Windows follow (see the roadmap).
@@ -50,6 +50,8 @@ crates/core      pure logic, no I/O: island reducer, springs, i18n (en/ko), conf
 crates/draw      tiny-skia + ab_glyph renderer -> premultiplied RGBA, the same on both systems
 crates/platform  Island controller + backends: win/ (layered window, SMTC, notifications, desktops)
 app              the rusty-island binary
+integrations/    winrust/: the WinRust Mac style patch and its installer
+legacy/          the projects this grew out of, as they were (not built)
 ```
 
 Memory: about 4 MB private on Windows (fonts are memory-mapped, frames are drawn only while the pill moves).

@@ -1,0 +1,1583 @@
+diff --git a/MAC-STYLE.md b/MAC-STYLE.md
+new file mode 100644
+index 0000000..f8d7b0b
+--- /dev/null
++++ b/MAC-STYLE.md
+@@ -0,0 +1,49 @@
++# WinRust Mac style (fork)
++
++[Lemxy/WinRust](https://github.com/Lemxy/WinRust) v0.8.0에 macOS 느낌의 **Mac** 스타일을 직접 만들어 넣은 포크입니다.
++모든 코드는 새로 작성했고, RAM을 적게 쓰는 것을 목표로 했습니다(topbar 약 11 MB).
++
++*A fork of WinRust v0.8.0 that adds a macOS-like "Mac" style: a frosted top menu bar and an apps-only dock with
++magnification, labels and a launch bounce. Written from scratch, kept light on memory.*
++
++## 무엇이 바뀌었나
++
++- **Mac 스타일** (`common/src/style.rs`): 팔레트, SF Pro / Segoe UI Variable 글꼴, DWM 아크릴 유리 효과.
++  이 스타일은 항상 화면 아래쪽에 독을 둡니다.
++- **상단 메뉴바** (`plugins/topbar/src/mb.rs`): 화면 맨 위의 얇은 유리 막대입니다.
++  - 왼쪽: 스타일 메뉴(톱니바퀴), 지금 앞에 있는 앱 이름
++  - 오른쪽: 트레이 아이콘, 입력 언어, 와이파이·볼륨·배터리, 한 줄 시계
++  - 기존 바의 그리기·클릭 코드를 그대로 재사용해서, 메뉴바를 위한 별도 구현이 없습니다.
++  - 팝업(달력, 빠른 설정, 트레이)은 메뉴바 바로 아래에 열립니다.
++- **앱 전용 독** (`plugins/topbar/src/main.rs`):
++  - 런처, 고정 앱, 실행 중인 앱, 구분선, 휴지통(rust-explorer의 휴지통 창을 엽니다)만 둡니다.
++  - 독은 모서리가 둥근 사각형입니다. DWM 유리는 창 영역(region)을 무시하기 때문에, DWM의 둥근 모서리 기능으로 잘라 냅니다.
++- **독 효과** (`plugins/topbar/src/dockfx.rs`):
++  - 마우스를 올린 아이콘이 커지고, 양옆 아이콘은 살짝만 커집니다. 커지는 중심은 마우스를 미끄러지듯 따라갑니다.
++  - 아이콘 위에 앱 이름 라벨이 뜹니다.
++  - 고정 앱을 실행하면 창이 뜰 때까지 아이콘이 독 위로 튀어 오릅니다.
++  - 아이콘은 크게 불러온 뒤 GDI+ bicubic으로 부드럽게 축소해서 그립니다.
++  - 애니메이션 프레임은 `DwmFlush`로 화면 갱신에 맞춥니다(75 Hz → 75 fps).
++- **작업 영역**: 최대화한 창은 메뉴바와 독 사이 공간만 씁니다.
++  rust-explorer 바탕화면도 같은 영역을 따릅니다(`plugins/rust-explorer/src/main.rs`).
++
++## 설치
++
++1. 원본 WinRust를 설치합니다([원본 README](README.md) 참고).
++2. 빌드 도구를 준비합니다: Rust (stable, MSVC), Visual Studio 2022 Build Tools와 Windows 11 SDK.
++3. 이 포크를 받아 패치한 플러그인을 빌드하고 설치합니다. 설치할 때 UAC 창이 뜹니다.
++
++   ```powershell
++   git clone -b mac-style https://github.com/mud-the-developer/WinRust.git
++   cd WinRust
++   cargo build --release
++   powershell -File scripts\update-plugin.ps1 topbar
++   powershell -File scripts\update-plugin.ps1 rust-explorer
++   ```
++
++4. 바의 톱니바퀴를 누르고 **Theme → Mac**을 고릅니다.
++
++## 라이선스
++
++원본과 같이 MIT 또는 Apache-2.0입니다([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
++원본 저작권은 Lemxy에게 있습니다.
+diff --git a/README.md b/README.md
+index 93ad001..2d443bf 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,8 @@
++> **This fork adds a macOS-like Mac style** (frosted top menu bar, apps-only dock with magnification).
++> See **[MAC-STYLE.md](MAC-STYLE.md)** for what changed and how to install it. The original README follows.
++>
++> **이 포크는 macOS 느낌의 Mac 스타일을 추가했습니다.** 바뀐 점과 설치 방법은 **[MAC-STYLE.md](MAC-STYLE.md)**를 보세요.
++
+ <p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
+ 
+ <h1 align="center">WinRust</h1>
+diff --git a/common/Cargo.toml b/common/Cargo.toml
+index 0580efc..8c1b6c6 100644
+--- a/common/Cargo.toml
++++ b/common/Cargo.toml
+@@ -5,4 +5,4 @@ edition = "2024"
+ license = "MIT OR Apache-2.0"
+ 
+ [dependencies]
+-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
++windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+diff --git a/common/src/style.rs b/common/src/style.rs
+index a445dad..7a1406e 100644
+--- a/common/src/style.rs
++++ b/common/src/style.rs
+@@ -16,9 +16,10 @@ pub enum Style {
+     Ruby,     // deep ruby, a smooth glossy gradient
+     Win98,    // BETA: classic grey, navy accent, square corners, Tahoma
+     Win7,     // BETA: Aero-like glass blue
++    Mac,      // a Mac-like desktop: a compact floating dock that hugs its icons, frosted graphite, dots under running apps
+ }
+ 
+-pub const ALL: [Style; 8] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
++pub const ALL: [Style; 9] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7, Style::Mac];
+ 
+ impl Style {
+     pub fn name(self) -> &'static str {
+@@ -31,8 +32,13 @@ impl Style {
+             Style::Ruby => "ruby",
+             Style::Win98 => "win98",
+             Style::Win7 => "win7",
++            Style::Mac => "mac",
+         }
+     }
++    /// The bar is a floating dock in the middle of the bottom edge (the dock styles).
++    pub fn docked(self) -> bool {
++        matches!(self, Style::Dock | Style::Mac)
++    }
+     /// Unknown or empty text (no file yet, a hand edit) is the normal style.
+     pub fn parse(s: &str) -> Style {
+         ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(s.trim())).unwrap_or(Style::Normal)
+@@ -217,7 +223,11 @@ fn side_code(s: Side) -> u8 {
+ }
+ 
+ /// The bar's edge (bottom unless %ProgramData%\WinRust\side.txt names another edge). Re-read once a second.
++/// The Mac style is a dock fixed to the bottom edge, whatever the file says.
+ pub fn side() -> Side {
++    if style() == Style::Mac {
++        return Side::Bottom;
++    }
+     if now_ms().saturating_sub(SIDE_AT.load(Relaxed)) > 1000 {
+         let s = side_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Side::Bottom, |s| Side::parse(&s));
+         SIDE.store(side_code(s), Relaxed);
+@@ -271,7 +281,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+ }
+ 
+ /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
+-pub const PALS: [Pal; 8] = [
++pub const PALS: [Pal; 9] = [
+     // normal: graphite with the Apple system blue
+     Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
+     // terminal: green on black
+@@ -288,8 +298,47 @@ pub const PALS: [Pal; 8] = [
+     Pal { bg: rgb(192, 192, 192), line: rgb(128, 128, 128), hover: rgb(212, 208, 200), active: rgb(160, 160, 160), accent: rgb(0, 0, 128), text: rgb(0, 0, 0), dim: rgb(64, 64, 64) },
+     // win7: Aero glass blue
+     Pal { bg: rgb(31, 58, 96), line: rgb(72, 108, 154), hover: rgb(58, 92, 138), active: rgb(74, 112, 160), accent: rgb(120, 190, 255), text: rgb(255, 255, 255), dim: rgb(176, 198, 226) },
++    // mac: frosted graphite, a light rim, system blue
++    Pal { bg: rgb(38, 38, 42), line: rgb(84, 84, 90), hover: rgb(58, 58, 63), active: rgb(66, 66, 72), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(160, 160, 166) },
+ ];
+ 
++/// Turns DWM's frosted blur behind `hwnd` on (`tint` from `glass_tint()`) or off. The window's own pixels still cover it:
++/// the painter clears the background pixels' alpha (`clear_alpha`) so the blur shows through there. Costs the process no
++/// memory: DWM blurs on the GPU. Returns false where Windows has no such call.
++pub unsafe fn set_glass(hwnd: windows_sys::Win32::Foundation::HWND, tint: Option<u32>) -> bool {
++    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
++    #[repr(C)]
++    struct Accent { state: u32, flags: u32, color: u32, anim: u32 }
++    #[repr(C)]
++    struct Data { attr: u32, data: *mut core::ffi::c_void, size: usize }
++    type F = unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND, *mut Data) -> i32;
++    let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
++    let m = unsafe { GetModuleHandleW(user32.as_ptr()) };
++    let Some(p) = (unsafe { GetProcAddress(m, c"SetWindowCompositionAttribute".as_ptr() as *const u8) }) else { return false };
++    let f: F = unsafe { std::mem::transmute(p) };
++    // 4 = ACCENT_ENABLE_ACRYLICBLURBEHIND (frosted, tinted), 0 = disabled; flag 2 = draw the tint colour
++    let mut a = match tint { Some(c) => Accent { state: 4, flags: 2, color: c, anim: 0 }, None => Accent { state: 0, flags: 0, color: 0, anim: 0 } };
++    let mut d = Data { attr: 19, data: &mut a as *mut Accent as *mut _, size: std::mem::size_of::<Accent>() }; // 19 = WCA_ACCENT_POLICY
++    unsafe { f(hwnd, &mut d) != 0 }
++}
++
++/// In a 32-bit top-down DIB of `n` pixels: the pixels of colour `bg` (COLORREF) become transparent (alpha 0, the glass shows),
++/// all others opaque. Anti-aliased edges were blended toward `bg` already, so over a `bg`-tinted blur they still look right.
++pub fn clear_alpha(px: &mut [u32], bg: u32) {
++    let key = (bg & 255) << 16 | (bg & 0xFF00) | (bg >> 16 & 255); // COLORREF 0x00BBGGRR -> DIB 0x00RRGGBB
++    for p in px.iter_mut() {
++        *p = if *p & 0xFF_FFFF == key { 0 } else { *p | 0xFF00_0000 };
++    }
++}
++
++/// The glass tint DWM blurs behind a frosted window, as the ACCENT_POLICY colour (0xAABBGGRR); None = an opaque style.
++pub fn glass_tint() -> Option<u32> {
++    (style() == Style::Mac).then(|| {
++        let a = (bar_opacity() as u32 * 255 / 100).clamp(80, 235); // the opacity setting: how much tint over the blur
++        a << 24 | (pal().bg & 0xFF_FFFF)
++    })
++}
++
+ /// Status colours shared by every style (Apple's dark-mode system green, yellow, red).
+ pub const GOOD: u32 = rgb(48, 209, 88);
+ pub const WARN: u32 = rgb(255, 214, 10);
+@@ -593,10 +642,30 @@ pub fn ui_face() -> &'static str {
+     match style() {
+         s if s.mono() => "Consolas",
+         Style::Win98 => "Tahoma",
++        Style::Mac => mac_face(),
+         _ => sans_face(),
+     }
+ }
+ 
++/// The Mac style's font: SF Pro Text when the user installed it, else Segoe UI Variable Display (rounder, tighter), else the sans.
++fn mac_face() -> &'static str {
++    static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
++    F.get_or_init(|| {
++        if font_file("SF-Pro-Text-Regular.otf") || font_file("SF-Pro.ttf") || user_font("SF-Pro-Text-Regular.otf") || user_font("SF-Pro.ttf") {
++            "SF Pro Text"
++        } else if font_file("SegUIVar.ttf") {
++            "Segoe UI Variable Display"
++        } else {
++            sans_face()
++        }
++    })
++}
++
++/// A font installed for the current user only (%LOCALAPPDATA%\Microsoft\Windows\Fonts).
++fn user_font(name: &str) -> bool {
++    std::env::var_os("LOCALAPPDATA").is_some_and(|l| PathBuf::from(l).join("Microsoft\\Windows\\Fonts").join(name).is_file())
++}
++
+ /// The icon font: Segoe Fluent Icons (Windows 11, same code points) or Segoe MDL2 Assets.
+ pub fn icon_face() -> &'static str {
+     static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+diff --git a/plugins/rust-explorer/src/main.rs b/plugins/rust-explorer/src/main.rs
+index 9fcd262..65a70c7 100644
+--- a/plugins/rust-explorer/src/main.rs
++++ b/plugins/rust-explorer/src/main.rs
+@@ -104,6 +104,7 @@ fn saved_place() -> Option<(bool, RECT)> {
+ /// The bar's actual edge wins over a stale work area left by its previous position.
+ fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::Style, autohide: bool, b: RECT, sh: i32) -> (i32, i32) {
+     use winrust_common::style::{Side, Style};
++    // the Mac dock reserves its strip like a plain bottom bar; the floating dock reserves nothing
+     if autohide || (theme == Style::Dock && side == Side::Bottom) { return (0, 0); }
+     if side == Side::Top || (side == Side::Bottom && theme == Style::Tiling) {
+         (b.bottom.max(0), 0)
+@@ -123,6 +124,8 @@ fn work_strips() -> (i32, i32) {
+     let bar = unsafe { FindWindowW(w("topbar").as_ptr(), ptr::null()) };
+     if bar.is_null() { return fallback; }
+     use winrust_common::style;
++    // the Mac style keeps a menu bar at the top and the dock at the bottom: the work area already leaves out both
++    if style::style() == style::Style::Mac && !style::autohide() { return fallback; }
+     let mut b: RECT = unsafe { std::mem::zeroed() };
+     if unsafe { GetWindowRect(bar, &mut b) } == 0 { return fallback; }
+     bar_strips(style::side(), style::style(), style::autohide(), b, sh)
+diff --git a/plugins/topbar/src/dockfx.rs b/plugins/topbar/src/dockfx.rs
+new file mode 100644
+index 0000000..7cd9d38
+--- /dev/null
++++ b/plugins/topbar/src/dockfx.rs
+@@ -0,0 +1,289 @@
++//! topbar: the Mac dock's motion. Icons swell around the pointer (the nearer, the bigger), the hovered app's name floats
++//! above it, and a pinned app bounces from its click until its window shows up.
++//! The bounce rises above the dock, out of its frosted window: a small per-pixel-alpha window carries the icon there.
++use super::*;
++
++thread_local! {
++    static MAG: Cell<(i32, bool)> = const { Cell::new((-1, false)) }; // last pointer x on the dock, pointer on it
++    static BOUNCE: Cell<(isize, u64)> = const { Cell::new((0, 0)) }; // the bouncing pin's key and when it was clicked
++    static BOUNCE_DRAW: Cell<Option<(HICON, i32, i32, i32)>> = const { Cell::new(None) }; // icon, centre x / y on the dock, size
++    static OVL: Cell<HWND> = const { Cell::new(null_mut()) };
++}
++
++const MAG_KEY: i32 = 9100; // hv() key of the magnification's strength (fades in and out with the pointer)
++pub(crate) const MAG_GROW: f32 = 0.45; // the icon right under the pointer: 45 % bigger
++const BOUNCE_MS: f32 = 650.0; // one hop
++const BOUNCE_FOR: u64 = 3900; // six hops at most
++
++thread_local! {
++    static SHOWN: Cell<(f32, u64, f32)> = const { Cell::new((-1.0, 0, 0.0)) }; // the swell's centre as drawn, when, its strength
++}
++
++pub(crate) fn pointer(x: Option<i32>) {
++    MAG.set(match x {
++        Some(x) => (x, true),
++        None => (MAG.get().0, false), // the last x stays for the fade out
++    });
++}
++
++/// Once per frame of the dock: the swell's strength fades with the pointer, and its centre glides after the pointer
++/// (a pointer that jumps, or reports only now and then as over Remote Desktop, still gives an even motion).
++pub(crate) unsafe fn frame_start() {
++    let (x, on) = MAG.get();
++    let s = hv(MAG_KEY, on);
++    let (mut shown, at, _) = SHOWN.get();
++    let now = now_ms();
++    if shown < 0.0 || s < 0.05 {
++        shown = x as f32; // appearing: straight under the pointer
++    } else {
++        let dt = now.saturating_sub(at).min(50) as f32;
++        shown += (x as f32 - shown) * (1.0 - (-dt / 55.0).exp());
++        if (x as f32 - shown).abs() > 0.3 {
++            BUSY.set(true); // still gliding: another frame
++        } else {
++            shown = x as f32;
++        }
++    }
++    SHOWN.set((shown, now, s));
++}
++
++/// How much an icon centred at `cx` swells now (0..1): a bell around the pointer.
++pub(crate) unsafe fn mag(cx: i32) -> f32 {
++    let (x, _, s) = SHOWN.get();
++    if s <= 0.0 || x < 0.0 {
++        return 0.0;
++    }
++    let d = (cx as f32 - x) / (mac_bw() + sc(4)) as f32;
++    s * (-d * d / 0.45).exp() // the hovered icon swells; its neighbours only a touch (about 5 %)
++}
++
++/// Posted to the dock right after DWM's next refresh: paint the next animation frame.
++pub(crate) const FRAME: u32 = WM_APP + 40;
++static FRAME_WANT: AtomicBool = AtomicBool::new(false);
++static FRAME_TO: AtomicIsize = AtomicIsize::new(0);
++static FRAMER: std::sync::OnceLock<thread::Thread> = std::sync::OnceLock::new();
++
++/// Asks for one more frame, in step with the display. A small thread sleeps in DwmFlush (it returns at DWM's next
++/// composition, i.e. the refresh) and then posts FRAME; between animations it is parked and costs nothing.
++pub(crate) fn next_frame(hwnd: HWND) {
++    FRAME_TO.store(hwnd as isize, Relaxed);
++    FRAME_WANT.store(true, Relaxed);
++    FRAMER
++        .get_or_init(|| {
++            thread::spawn(|| loop {
++                while !FRAME_WANT.swap(false, Relaxed) {
++                    thread::park();
++                }
++                let t = std::time::Instant::now();
++                unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
++                // no composition to wait for (display asleep, a locked session): DwmFlush returns at once; pace at ~75 Hz
++                if let Some(rest) = std::time::Duration::from_millis(13).checked_sub(t.elapsed()).filter(|_| t.elapsed().as_millis() < 3) {
++                    thread::sleep(rest);
++                }
++                unsafe { PostMessageW(FRAME_TO.load(Relaxed) as HWND, FRAME, 0, 0) };
++            })
++            .thread()
++            .clone()
++        })
++        .unpark();
++}
++
++static PAINT_LOG: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
++thread_local! { static PAINTS: Cell<(u32, u128, u128)> = const { Cell::new((0, 0, 0)) }; } // frames, total µs, worst µs
++
++/// With %ProgramData%\WinRust\debug-paint.txt present: the dock's paint times, every 150 frames, into paint-times.txt.
++pub(crate) fn paint_took(t0: std::time::Instant) {
++    let Some(dir) = PAINT_LOG.get_or_init(|| {
++        let d = PathBuf::from(std::env::var_os("ProgramData").unwrap_or_default()).join("WinRust");
++        d.join("debug-paint.txt").exists().then_some(d)
++    }) else {
++        return;
++    };
++    let us = t0.elapsed().as_micros();
++    let (n, sum, worst) = PAINTS.get();
++    let (n, sum, worst) = (n + 1, sum + us, worst.max(us));
++    if n >= 150 {
++        let line = format!("{n} frames: avg {:.2} ms, worst {:.2} ms\n", sum as f64 / n as f64 / 1000.0, worst as f64 / 1000.0);
++        let _ = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("paint-times.txt")).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
++        PAINTS.set((0, 0, 0));
++    } else {
++        PAINTS.set((n, sum, worst));
++    }
++}
++
++/// A pinned app was started from the dock: its icon bounces until a window of it appears.
++pub(crate) fn launched(key: isize) {
++    BOUNCE.set((key, unsafe { now_ms() }));
++}
++
++/// How high the icon of `key` is in its bounce now; None when it is not bouncing.
++pub(crate) unsafe fn bounce(key: isize, running: bool) -> Option<i32> {
++    let (k, at) = BOUNCE.get();
++    let t = now_ms().saturating_sub(at);
++    if k != key || at == 0 || running || t >= BOUNCE_FOR {
++        if k == key && at != 0 {
++            BOUNCE.set((0, 0));
++        }
++        return None;
++    }
++    BUSY.set(true); // the next frame
++    Some((sc(22) as f32 * (std::f32::consts::PI * t as f32 / BOUNCE_MS).sin().abs()) as i32)
++}
++
++/// mac_button hands the bouncing icon here instead of drawing it on the dock.
++pub(crate) fn draw_later(ic: HICON, cx: i32, cy: i32, size: i32) {
++    BOUNCE_DRAW.set(Some((ic, cx, cy, size)));
++}
++
++/// After a paint of the dock: shows the bouncing icon in its own window above the dock, or hides that window.
++pub(crate) unsafe fn overlay(bar: HWND) {
++    let w = OVL.get();
++    let Some((ic, cx, cy, size)) = BOUNCE_DRAW.take() else {
++        if !w.is_null() && IsWindowVisible(w) != 0 {
++            ShowWindow(w, SW_HIDE);
++        }
++        return;
++    };
++    let w = if w.is_null() {
++        let hi = GetModuleHandleW(null());
++        let class = wide("topbar_bounce");
++        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });
++        let w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null());
++        OVL.set(w);
++        w
++    } else {
++        w
++    };
++    let size = size.max(1);
++    let mut br: RECT = zeroed();
++    GetWindowRect(bar, &mut br);
++    let sdc = GetDC(null_mut());
++    // the icon over black and over white: their difference is its exact alpha (as the frosted dock does it)
++    let mut bi: BITMAPINFO = zeroed();
++    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..zeroed() };
++    let (mut b, mut wb): (*mut core::ffi::c_void, *mut core::ffi::c_void) = (null_mut(), null_mut());
++    let (bmp, wbmp) = (CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut b, null_mut(), 0), CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut wb, null_mut(), 0));
++    let (dc, wdc) = (CreateCompatibleDC(sdc), CreateCompatibleDC(sdc));
++    let (old, wold) = (SelectObject(dc, bmp), SelectObject(wdc, wbmp));
++    if !b.is_null() && !wb.is_null() {
++        let r = RECT { left: 0, top: 0, right: size, bottom: size };
++        FillRect(dc, &r, GetStockObject(BLACK_BRUSH));
++        FillRect(wdc, &r, GetStockObject(WHITE_BRUSH));
++        draw_icon(dc, ic, 0, 0, size);
++        draw_icon(wdc, ic, 0, 0, size);
++        GdiFlush();
++        let n = (size * size) as usize;
++        unmix(std::slice::from_raw_parts_mut(b as *mut u32, n), std::slice::from_raw_parts(wb as *const u32, n));
++        let dst = POINT { x: br.left + cx - size / 2, y: br.top + cy - size / 2 };
++        let sz = SIZE { cx: size, cy: size };
++        let src = POINT { x: 0, y: 0 };
++        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
++        UpdateLayeredWindow(w, sdc, &dst, &sz, dc, &src, 0, &blend, ULW_ALPHA);
++        if IsWindowVisible(w) == 0 {
++            SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
++        }
++    }
++    SelectObject(dc, old);
++    SelectObject(wdc, wold);
++    DeleteObject(bmp);
++    DeleteObject(wbmp);
++    DeleteDC(dc);
++    DeleteDC(wdc);
++    ReleaseDC(null_mut(), sdc);
++}
++
++thread_local! {
++    // an icon's pixels as a GDI+ bitmap (with the buffer it reads from), made once per icon handle
++    static HQ: RefCell<HashMap<usize, (*mut windows_sys::Win32::Graphics::GdiPlus::GpBitmap, Vec<u32>)>> = RefCell::new(HashMap::new());
++}
++
++/// Drops the smooth copies (the icons were loaded again: their old handles are gone and may be reused).
++pub(crate) unsafe fn forget() {
++    HQ.with_borrow_mut(|m| {
++        for (_, (b, _)) in m.drain() {
++            if !b.is_null() {
++                windows_sys::Win32::Graphics::GdiPlus::GdipDisposeImage(b as *mut _);
++            }
++        }
++    });
++}
++
++/// Size the dock's icons are loaded at: big enough that the largest swell is a step down, never a blow-up.
++pub(crate) fn load_px() -> i32 {
++    (icon_px() as f32 * (1.0 + MAG_GROW)).ceil() as i32 + 8
++}
++
++/// Draws `ic` at `size`, smoothly scaled (bicubic, GDI+): DrawIconEx stretches by dropping and repeating pixels, which
++/// showed as jagged, blocky icons once they swelled. Icons without an alpha channel fall back to DrawIconEx.
++pub(crate) unsafe fn draw_icon(dc: HDC, ic: HICON, x: i32, y: i32, size: i32) {
++    use windows_sys::Win32::Graphics::GdiPlus::*;
++    if ic.is_null() || size <= 0 {
++        return;
++    }
++    let bmp = HQ.with_borrow_mut(|m| {
++        if m.len() > 256 {
++            // icons of closed windows never leave on their own
++            for (_, (b, _)) in m.drain() {
++                GdipDisposeImage(b as *mut GpImage);
++            }
++        }
++        if let Some(e) = m.get(&(ic as usize)) {
++            return e.0;
++        }
++        let mut ii: ICONINFO = zeroed();
++        let mut made = (null_mut(), Vec::new());
++        if GetIconInfo(ic, &mut ii) != 0 {
++            let mut bm: BITMAP = zeroed();
++            if !ii.hbmColor.is_null() && GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 && bm.bmWidth > 0 {
++                let (w, h) = (bm.bmWidth, bm.bmHeight);
++                let mut bi: BITMAPINFO = zeroed();
++                bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..zeroed() };
++                let mut px = vec![0u32; (w * h) as usize];
++                let sdc = GetDC(null_mut());
++                let ok = GetDIBits(sdc, ii.hbmColor, 0, h as u32, px.as_mut_ptr() as *mut _, &mut bi, DIB_RGB_COLORS) != 0;
++                ReleaseDC(null_mut(), sdc);
++                if ok && px.iter().any(|p| p >> 24 != 0) {
++                    let mut b: *mut GpBitmap = null_mut();
++                    // straight (not premultiplied) BGRA, as icons keep it
++                    if GdipCreateBitmapFromScan0(w, h, w * 4, 0x26200A, px.as_ptr() as *const u8, &mut b) == 0 {
++                        made = (b, px);
++                    }
++                }
++            }
++            if !ii.hbmColor.is_null() {
++                DeleteObject(ii.hbmColor);
++            }
++            if !ii.hbmMask.is_null() {
++                DeleteObject(ii.hbmMask);
++            }
++        }
++        let b = made.0;
++        m.insert(ic as usize, made);
++        b
++    });
++    let mut g: *mut GpGraphics = null_mut();
++    if bmp.is_null() || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
++        DrawIconEx(dc, x, y, ic, size, size, 0, null_mut(), DI_NORMAL);
++        return;
++    }
++    GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
++    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
++    GdipDrawImageRectI(g, bmp as *mut GpImage, x, y, size, size);
++    GdipDeleteGraphics(g);
++}
++
++/// The label over a dock button: the app's name, like macOS (not the window's title).
++pub(crate) unsafe fn label(h: i32) -> String {
++    match h {
++        0 => t!("Приложения", "Apps", ja: "アプリ", pt: "Apps", zh: "应用").into(),
++        i if i >= 1 => {
++            let (wins, lnk) = BTNS.with_borrow(|b| b.get(i as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| wstr_of(&x.lnk))))))).unwrap_or_default();
++            match (lnk, wins.first()) {
++                (Some(l), _) => std::path::Path::new(&l).file_stem().unwrap_or_default().to_string_lossy().into(),
++                (None, Some(&w)) => mb::name_of(w),
++                _ => String::new(),
++            }
++        }
++        _ => tip_text(h),
++    }
++}
+diff --git a/plugins/topbar/src/fly.rs b/plugins/topbar/src/fly.rs
+index 0710977..f67446c 100644
+--- a/plugins/topbar/src/fly.rs
++++ b/plugins/topbar/src/fly.rs
+@@ -2042,7 +2042,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
+                             })
+                         });
+                         if !ic.is_null() {
+-                            DrawIconEx(dc, rc.left + sc(13), (rc.top + rc.bottom - icon_px()) / 2, ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL); // at its loaded size: no stretching
++                            crate::dockfx::draw_icon(dc, ic, rc.left + sc(13), (rc.top + rc.bottom - icon_px()) / 2, icon_px()); // smoothly scaled (the Mac style loads icons bigger)
+                         }
+                         let store = wstr(&app.1).starts_with("shell:");
+                         text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index f70b9d0..d4994bd 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -31,6 +31,8 @@ mod shot;
+ mod lang;
+ mod settings;
+ mod second; // a bar on every other monitor
++mod mb; // the Mac style's menu bar at the top
++mod dockfx; // the Mac dock's magnification, labels and launch bounce
+ mod notif; // notifications under the calendar
+ mod thumbs;
+ mod wmi;
+@@ -79,7 +81,19 @@ fn vert() -> bool {
+ }
+ /// The floating dock (a pill in the middle of the bottom edge).
+ fn dock() -> bool {
+-    style() == Style::Dock && i18n::style::side() == i18n::style::Side::Bottom
++    style().docked() && i18n::style::side() == i18n::style::Side::Bottom
++}
++/// The Mac-like dock: compact, taller, frosted.
++fn mac() -> bool {
++    style() == Style::Mac && dock()
++}
++/// The gear: on the menu bar in the Mac style (never on its dock), else unless turned off.
++fn gear_on() -> bool {
++    if mac() { mb::on() } else { opt(Opt::NoGear) == 0 }
++}
++/// Left edge of the Mac dock's trash slot, at the right end of a dock `w` wide.
++fn trash_x(w: i32) -> i32 {
++    w - sc(8) - mac_bw()
+ }
+ /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
+ unsafe fn bar_x() -> i32 {
+@@ -101,10 +115,22 @@ unsafe fn axis_len() -> i32 {
+ fn dock_gap() -> i32 {
+     if dock() { sc(8) } else { 0 }
+ }
++/// The Mac dock hugs what it holds: every button at full size, a divider and the trash (the tray, the system group and
++/// the clock are on the menu bar).
++fn mac_width() -> i32 {
++    let n = BTNS.with_borrow(|b| b.len()) as i32 + lead_keys().len() as i32;
++    sc(8) + n * (mac_bw() + sc(4)) - sc(4) + sc(16) + mac_bw() + sc(8)
++}
++fn mac_bw() -> i32 {
++    sc(MAC_BW + [-6, 0, 8][i18n::style::bar_size() as usize % 3])
++}
+ /// Screen x and width of the bar: the whole screen, or the dock in the middle.
+ unsafe fn bar_x_w() -> (i32, i32) {
+     let cx = GetSystemMetrics(SM_CXSCREEN);
+-    if dock() {
++    if mac() {
++        let w = mac_width().min(cx);
++        ((cx - w) / 2, w)
++    } else if dock() {
+         let w = (cx * 3 / 5).max(sc(720)).min(cx);
+         ((cx - w) / 2, w)
+     } else {
+@@ -117,7 +143,7 @@ unsafe fn bar_y() -> i32 {
+ }
+ /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
+ unsafe fn pop_y(h: i32) -> i32 {
+-    if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if at_top() { bar_h() + sc(8) } else { bar_top() - sc(8) - h }
++    if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if mb::pop() { mb::height() + sc(6) } else if at_top() { bar_h() + sc(8) } else { bar_top() - sc(8) - h }
+ }
+ const GOOD: u32 = winrust_common::style::GOOD;
+ const BAD: u32 = winrust_common::style::BAD;
+@@ -126,6 +152,8 @@ const CALLBACK: u32 = WM_APP + 1;
+ const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
+ const NO_WINDOW: u32 = 0x0800_0000;
+ const BAR_H: i32 = 40;
++const MAC_H: i32 = 64; // the Mac dock: room for big icons, their lift on hover and the running dots
++const MAC_BW: i32 = 50; // the Mac dock's button slot
+ // hit-test results. Buttons (Start, pins, windows) are >= 0 in left-to-right order; tray apps are TAPP + index.
+ const NONE: i32 = -1;
+ const SEARCH: i32 = -10;
+@@ -142,6 +170,7 @@ const GEAR_X: (i32, i32) = (6, 36); // its left edge and width, before scaling (
+ const POW_R: i32 = -15; // Restart button next to the clock (#173)
+ const POW_S: i32 = -16; // Shut down button
+ const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
++const TRASH: i32 = -18; // the Mac dock's trash at its right end
+ // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
+ // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
+ const SYS_LANG: i32 = 42; // the language label's slot
+@@ -320,7 +349,7 @@ fn icon_sc(v: i32) -> i32 {
+ }
+ fn bar_h() -> i32 {
+     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
+-    if vert() { sc(60 + d) } else { sc(BAR_H + d) }
++    if vert() { sc(60 + d) } else if mac() { sc(MAC_H + d) } else { sc(BAR_H + d) }
+ }
+ /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
+ /// volume icon and the clock (and a click on empty space opened the battery panel).
+@@ -342,7 +371,11 @@ fn clock_w() -> i32 {
+         let [_, f_small, _, f_bold] = bar_fonts();
+         let dc = CreateCompatibleDC(null_mut());
+         let (tm, dt) = clock_texts();
+-        let w = clock_cell_w(text_size(dc, f_bold, &tm).0, text_size(dc, f_small, &dt).0);
++        let w = if mb::on() {
++            text_size(dc, bar_fonts()[0], &format!("{dt}  {tm}")).0 + 2 * sc(CLOCK_PAD) // one line on the menu bar
++        } else {
++            clock_cell_w(text_size(dc, f_bold, &tm).0, text_size(dc, f_small, &dt).0)
++        };
+         DeleteDC(dc);
+         w
+     }
+@@ -378,7 +411,7 @@ unsafe fn fly_toggle() {
+     FHOT.set(-1);
+     let scr = GetSystemMetrics(SM_CXSCREEN);
+     let (bx, bw) = bar_x_w();
+-    let cx = bx + layout(if vert() { axis_len() } else { bw }).apps.0 + sc(12); // above the chevron
++    let cx = if mac() { mb::layout_now().apps.0 + sc(12) } else { bx + layout(if vert() { axis_len() } else { bw }).apps.0 + sc(12) }; // above the chevron
+     SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
+     let (x, y) = if vert() { (side_x(fw), (cx - fh / 2).min(GetSystemMetrics(SM_CYSCREEN) - fh - sc(8)).max(sc(8))) } else { ((cx - fw / 2).min(scr - fw - sc(8)).max(sc(8)), pop_y(fh)) };
+     TF_ANIM.set((now_ms(), x, y));
+@@ -545,6 +578,7 @@ unsafe fn tip_text(h: i32) -> String {
+         0 => "Start".into(),
+         TAPP => "Hidden icons".into(),
+         GEAR => t!("Стиль", "Style", ja: "スタイル", pt: "Estilo", zh: "样式").into(),
++        TRASH => t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").into(),
+         SHOWDESK => t!("Показать рабочий стол", "Show desktop", ja: "デスクトップを表示", pt: "Mostrar a área de trabalho", zh: "显示桌面").into(),
+         CLOCK => {
+             let mut t: SYSTEMTIME = zeroed();
+@@ -889,8 +923,9 @@ unsafe fn place(hwnd: HWND) {
+     ab.cbSize = size_of::<APPBARDATA>() as u32;
+     ab.hWnd = hwnd;
+     // the reserved strip: the bar itself plus the dock's gap under it
+-    // the dock reserves nothing: maximized windows take the whole screen and the dock slides away over them
+-    let strip = if dock() || i18n::style::autohide() { 0 } else { bar_h() };
++    // the dock reserves nothing: maximized windows take the whole screen and the dock slides away over them.
++    // The Mac dock is fixed: it keeps its height and the gap under it, so no window ever covers it.
++    let strip = if i18n::style::autohide() || (dock() && !mac()) { 0 } else if mac() { bar_h() + dock_gap() } else { bar_h() };
+     if vert() {
+         let left = i18n::style::side() == i18n::style::Side::Left;
+         ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
+@@ -916,11 +951,20 @@ unsafe fn place(hwnd: HWND) {
+     // windows slide under the bar and, covering the whole monitor, count as "fullscreen" and hide the bar.
+     // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
+     let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
++    let mut work = work;
++    if mac() && !i18n::style::autohide() {
++        work.top = work.top.max(mb::height()); // the menu bar's strip at the top
++    }
+     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
+     set_work_area(work);
+     let (x, w) = bar_x_w();
+     // the dock is a pill; the other styles a plain strip
+-    SetWindowRgn(hwnd, if dock() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
++    // DWM's frosted glass ignores a window region and fills the whole rectangle (a square showed around the pill). Its own
++    // rounded corners do clip it: the frosted Mac dock is a rounded rectangle with DWM's radius (mac_radius), no region.
++    let frosted = mac() && winrust_common::style::glass_tint().is_some();
++    let corner: u32 = if frosted { 2 } else { 0 }; // DWMWCP_ROUND / DWMWCP_DEFAULT
++    windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, 33, &corner as *const u32 as *const _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
++    SetWindowRgn(hwnd, if dock() && !frosted { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+     if vert() {
+         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
+     } else {
+@@ -930,6 +974,7 @@ unsafe fn place(hwnd: HWND) {
+     }
+     InvalidateRect(hwnd, null(), 0);
+     second::sync();
++    mb::sync();
+ }
+ 
+ /// How far from its screen edge the bar may sit after ABM_QUERYPOS (room left for other appbars). Explorer sometimes answers
+@@ -1161,7 +1206,7 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
+ 
+ /// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
+ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
+-    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), icon_px());
++    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), load_px());
+     if !ic.is_null() {
+         return ic;
+     }
+@@ -1179,8 +1224,12 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
+ 
+ /// Size app icons are drawn at. Icons are loaded at exactly this size:
+ /// a 32 px icon stretched by DrawIconEx comes out jagged.
++/// Size icons are loaded at: the Mac dock loads them bigger than drawn (dockfx::load_px), so a swell only scales down.
++fn load_px() -> i32 {
++    if mac() { dockfx::load_px() } else { icon_px() }
++}
+ fn icon_px() -> i32 {
+-    icon_sc(24)
++    icon_sc(if mac() { 34 } else { 24 })
+ }
+ 
+ /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
+@@ -1208,6 +1257,7 @@ thread_local! {
+ 
+ /// Recreate cached app icons after the size changes so they remain crisp.
+ unsafe fn reload_icons() {
++    dockfx::forget(); // the old handles go: so do their smooth copies
+     PINS.with_borrow_mut(|pins| {
+         for pin in pins.iter_mut() {
+             let icon = lnk_icon(&pin.lnk, &pin.target);
+@@ -1243,7 +1293,7 @@ unsafe fn win_icon(w: HWND) -> HICON {
+         }
+         return own(w);
+     }
+-    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, icon_px())));
++    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, load_px())));
+     if ic.is_null() { own(w) } else { ic }
+ }
+ 
+@@ -1273,7 +1323,7 @@ unsafe fn store_icon(frame: HWND) -> HICON {
+         return null_mut();
+     }
+     let id = format!(r"shell:AppsFolder\{}", wstr_of(&buf));
+-    EXE_ICONS.with_borrow_mut(|m| *m.entry(id.clone()).or_insert_with(|| item_icon(&id, icon_px())))
++    EXE_ICONS.with_borrow_mut(|m| *m.entry(id.clone()).or_insert_with(|| item_icon(&id, load_px())))
+ }
+ 
+ /// "c:\program files\windowsapps\claude_5.1.0.0_x64__pzs8\app\claude.exe" -> ("claude_pzs8", "app\claude.exe"):
+@@ -1779,7 +1829,7 @@ fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
+ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
+     SelectObject(dc, f_glyph);
+     let all = [
+-        (GEAR, (opt(Opt::NoGear) == 0).then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
++        (GEAR, gear_on().then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
+         (SEARCH, l.lead_pos(SEARCH), l.bw, "\u{E721}"),
+         (TASKVIEW, l.lead_pos(TASKVIEW), l.bw, "\u{E7C4}"),
+     ];
+@@ -1905,7 +1955,7 @@ fn layout(w: i32) -> Layout {
+     let btns_len = BTNS.with_borrow(|b| b.len()) as i32;
+     let lead = lead_keys().len() as i32;
+     let total_n = btns_len + lead; // + the search and Task View slots
+-    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
++    let bw = if mac() { mac_bw() } else { (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3])) };
+     let group_n = total_n - i32::from(sl);
+     // centered on search + (Start if not pinned left) + pins only: opening an unpinned window adds a button on the right instead of shifting left
+     let fixed = (PINS.with_borrow(|p| p.len()) as i32 + lead + if sl { 0 } else { 1 }).min(group_n);
+@@ -1918,9 +1968,15 @@ fn layout(w: i32) -> Layout {
+     } else {
+         (0, sc(GEAR_X.0))
+     };
+-    let left_min = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
+-    let x0 = if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
++    let left_min = if mac() && !mb::on() { sc(8) } else { gear_x + if gear_on() { sc(GEAR_X.1 + 6) } else { 0 } };
++    // the Mac dock is as wide as its contents: the buttons start right after the gear
++    let x0 = if mac() { left_min } else { if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min) }; // clear of the gear (and Start if pinned left)
+     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
++    if mac() && !mb::on() {
++        // the Mac dock: none of the right group (it is on the menu bar), all of it off past the end
++        let far = (i32::MAX / 4, i32::MAX / 4);
++        return Layout { lead, gear_x, start_x, x0, bw, gap, power: far, apps: far, sys: far, wid: far, clock: far };
++    }
+     Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
+ }
+ 
+@@ -1929,7 +1985,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+     GetClientRect(hwnd, &mut r);
+     // a side bar runs the same layout along its height
+     let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
+-    let (sl, gear) = (i18n::style::start_left(), opt(Opt::NoGear) == 0);
++    let (sl, gear) = (i18n::style::start_left(), gear_on());
++    if mac() && !mb::on() && x >= trash_x(r.right) {
++        return TRASH;
++    }
+     if sl {
+         if x < l.start_x + l.bw {
+             return 0; // Start reaches all the way to the screen corner
+@@ -1960,7 +2019,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+     if x >= l.apps.0 {
+         return TAPP + (x - l.apps.0) / sc(24);
+     }
+-    let n = BTNS.with_borrow(|b| b.len()) as i32 + l.lead - i32::from(sl);
++    if mac() && mb::on() {
++        return NONE; // the app's name
++    }
++    let n =BTNS.with_borrow(|b| b.len()) as i32 + l.lead - i32::from(sl);
+     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
+     if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
+ }
+@@ -2176,6 +2238,7 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
+ unsafe fn fs_update(hwnd: HWND) {
+     second::update(hwnd);
+     let fs = fs_settled(fullscreen_now(hwnd));
++    mb::update(fs);
+     // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
+     // edges all the time); Win opens Start, which brings the bar with it
+     let mut pt = POINT { x: 0, y: 0 };
+@@ -2204,7 +2267,7 @@ unsafe fn fs_update(hwnd: HWND) {
+     }
+     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
+     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
+-    let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
++    let poll = i18n::style::autohide() || (dock() && !mac()) || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
+     if FS_POLL.replace(poll) != poll {
+         if poll {
+             SetTimer(hwnd, 3, 250, None);
+@@ -2222,7 +2285,8 @@ thread_local! {
+ /// The dock is in the way of the window in front (one dragged down under it): it hides like over the
+ /// desktop and comes back when the pointer touches the bottom edge.
+ unsafe fn dock_covered() -> bool {
+-    if !dock() {
++    // the Mac dock keeps its own strip of the screen (place()): windows stay clear of it, it never has to slide away
++    if !dock() || mac() {
+         return false;
+     }
+     let fg = GetForegroundWindow();
+@@ -2414,6 +2478,7 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
+         SIG.set((s, 0));
+         InvalidateRect(hwnd, null(), 0);
+         second::invalidate();
++        mb::invalidate();
+     } else if tick {
+         SIG.set((s, quiet + 1));
+     }
+@@ -2616,6 +2681,13 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
+     bmp = CreateCompatibleBitmap(wdc, cr.right, h);
+     SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
+     BG.set((dc, bmp, key));
++    if mac() {
++        // the Mac dock: the panel colour (cleared to glass by paint) inside a soft light rim that follows the pill
++        fill(dc, cr, pal().bg, 0);
++        fill(dc, cr, mix(pal().bg, pal().text, 0.22), h);
++        fill(dc, RECT { left: 1, top: 1, right: cr.right - 1, bottom: h - 1 }, pal().bg, h - 2);
++        return dc;
++    }
+     // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
+     let lit = mix(pal().bg, pal().text, 0.045);
+     if vert() {
+@@ -2641,6 +2713,99 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
+     dc
+ }
+ 
++thread_local! {
++    // the trash's icons (empty, full), loaded once, and (when last asked, full)
++    static TRASH_ICONS: Cell<[HICON; 2]> = const { Cell::new([null_mut(); 2]) };
++    static TRASH_FULL: Cell<(u64, bool)> = const { Cell::new((0, false)) };
++}
++
++/// The Recycle Bin has something in it (asked at most every 3 s: it walks every drive's bin).
++unsafe fn trash_full() -> bool {
++    use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
++    let (at, full) = TRASH_FULL.get();
++    let now = now_ms();
++    if now.saturating_sub(at) < 3000 && at != 0 {
++        return full;
++    }
++    let mut q: SHQUERYRBINFO = zeroed();
++    q.cbSize = size_of::<SHQUERYRBINFO>() as u32;
++    let full = SHQueryRecycleBinW(null(), &mut q) >= 0 && q.i64NumItems > 0;
++    TRASH_FULL.set((now, full));
++    full
++}
++
++/// The Mac dock's right end: a divider and the trash (the system's own Recycle Bin icon, empty or full).
++unsafe fn paint_trash(dc: HDC, cr: RECT, mid: i32, hot: i32) {
++    use windows_sys::Win32::UI::Shell::{SHDefExtractIconW, SHGetStockIconInfo, SHGSI_ICONLOCATION, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL};
++    let x = trash_x(cr.right);
++    fill(dc, RECT { left: x - sc(9), top: mid - sc(16), right: x - sc(9) + sc(1).max(1), bottom: mid + sc(12) }, mix(pal().bg, pal().text, 0.28), 0);
++    let full = trash_full() as usize;
++    let mut icons = TRASH_ICONS.get();
++    if icons[full].is_null() {
++        // where the system keeps the bin's icon, then that icon at the dock's load size (the stock HICON is only 32 px)
++        let mut si: SHSTOCKICONINFO = zeroed();
++        si.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
++        if SHGetStockIconInfo(if full == 1 { SIID_RECYCLERFULL } else { SIID_RECYCLER }, SHGSI_ICONLOCATION, &mut si) >= 0 {
++            let mut big: HICON = null_mut();
++            SHDefExtractIconW(si.szPath.as_ptr(), si.iIcon, 0, &mut big, null_mut(), load_px() as u32);
++            icons[full] = big;
++            TRASH_ICONS.set(icons);
++        }
++    }
++    let cx = x + mac_bw() / 2;
++    let (th, tp) = (dockfx::mag(cx), press_t(TRASH));
++    let _ = hot;
++    let grow = (1.0 + dockfx::MAG_GROW * th) * (1.0 - 0.14 * tp);
++    let cy = mid - sc(3) - (sc(3) as f32 * th) as i32;
++    let isz = (((icon_px().min(cr.bottom - sc(10)) as f32) * grow) as i32).min(2 * cy);
++    dockfx::draw_icon(dc, icons[full], cx - isz / 2, cy - isz / 2, isz);
++}
++
++/// One button of the Mac dock: no tile behind it; the icon swells and lifts as the pointer nears (`th`, 0..1), squeezes
++/// on a click, bounces while its app starts, and a small dot under it marks a running app (brighter for the active one).
++unsafe fn mac_button(dc: HDC, b: &Btn, i: usize, r: RECT, mid: i32, th: f32, tp: f32, lit: bool) {
++    let (cx, h) = ((r.left + r.right) / 2, r.bottom - r.top);
++    let grow = (1.0 + dockfx::MAG_GROW * th) * (1.0 - 0.14 * tp);
++    let lift = (sc(3) as f32 * th) as i32;
++    let cy = mid - sc(3) - lift;
++    if i == 0 {
++        // Start: a launcher of nine rounded tiles, shaded from the accent toward white
++        // the tile behind (3 t + 6 g, g ~ t / 3) is the size of an app icon, and stays inside the dock when it swells
++        let outer = ((icon_px() as f32 * 1.1 * grow) as i32).min(2 * cy - sc(2));
++        let t = ((outer - 6) as f32 / 4.92) as i32;
++        let g = (t as f32 * 0.32) as i32 + 1;
++        let span = 3 * t + 2 * g;
++        let (x0, y0) = (cx - span / 2, cy - span / 2);
++        fill(dc, RECT { left: x0 - g * 2, top: y0 - g * 2, right: x0 + span + g * 2, bottom: y0 + span + g * 2 }, mix(pal().bg, pal().text, 0.12 + 0.08 * th), (span + g * 4) / 3);
++        for k in 0..9 {
++            let (col, row) = (k % 3, k / 3);
++            let shade = mix(pal().accent, rgb(255, 255, 255), 0.12 * (col + row) as f32);
++            let (px, py) = (x0 + col * (t + g), y0 + row * (t + g));
++            fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, shade, t / 2);
++        }
++        return;
++    }
++    let ic = match b.pin {
++        Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
++        None => b.icon,
++    };
++    let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
++    let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
++    let isz = (((icon_px().min(h - sc(10)) as f32) * grow * (0.55 + 0.45 * appear(key))) as i32).min(2 * cy);
++    if !ic.is_null() {
++        match b.pin.and_then(|p| dockfx::bounce(-(p as isize) - 1, !b.wins.is_empty())) {
++            Some(up) => dockfx::draw_later(ic, cx, cy - up, isz), // above the dock: its own window carries it
++            None => dockfx::draw_icon(dc, ic, cx - isz / 2, cy - isz / 2, isz),
++        }
++    }
++    if !b.wins.is_empty() {
++        let d = sc(4).max(3);
++        let y = r.bottom - sc(3) - d;
++        let col = if lit { pal().text } else { mix(pal().dim, pal().bg, 0.15) };
++        fill(dc, RECT { left: cx - d / 2, top: y, right: cx - d / 2 + d, bottom: y + d }, col, d);
++    }
++}
++
+ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
+     key_of((scale.to_bits(), ui, icon, icon_size))
+ }
+@@ -2649,7 +2814,9 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
+ unsafe fn bar_fonts() -> [HFONT; 4] {
+     let icon_size = i18n::style::icon_size();
+     let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
+-    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64;
++    // the frosted bar uses grey anti-aliasing: ClearType's coloured edges come out wrong once alpha is taken from two passes
++    let quality: u32 = if winrust_common::style::glass_tint().is_some() { 4 } else { 5 }; // ANTIALIASED / CLEARTYPE_QUALITY
++    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64 ^ (quality as u64) << 40;
+     let (fonts, k) = FONTS.get();
+     if k == key {
+         return fonts;
+@@ -2658,7 +2825,7 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
+         DeleteObject(f);
+     });
+     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
+-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
++    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, quality, 0, f.as_ptr());
+     let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
+     let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
+     FONTS.set((fonts, key));
+@@ -2672,19 +2839,120 @@ unsafe fn paint(hwnd: HWND) {
+     GetClientRect(hwnd, &mut cr);
+     let h = cr.bottom;
+     BUSY.set(false);
+-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
++    let t0 = std::time::Instant::now();
++    if mac() && !mb::on() {
++        dockfx::frame_start(); // the swell's centre glides toward the pointer
++    }
++    if mac() && !mb::on() {
++        // the Mac dock hugs its buttons: a window opened or closed changes its width
++        let mut wr: RECT = zeroed();
++        GetWindowRect(hwnd, &mut wr);
++        if wr.right - wr.left != bar_x_w().1 {
++            EndPaint(hwnd, &ps);
++            place(hwnd);
++            return;
++        }
++    }
++    // the frosted Mac dock paints into a 32-bit DIB, so the background pixels can be made clear for the blur behind
++    let mut bits: *mut core::ffi::c_void = null_mut();
++    let glass = winrust_common::style::glass_tint().is_some();
++    let bmp = if glass {
++        let mut bi: BITMAPINFO = zeroed();
++        bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: cr.right, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..zeroed() };
++        CreateDIBSection(wdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
++    } else {
++        CreateCompatibleBitmap(wdc, cr.right, h)
++    };
++    let dc = CreateCompatibleDC(wdc);
+     let old = SelectObject(dc, bmp);
+-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
+-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
++    let fonts = bar_fonts();
++    let of = SelectObject(dc, fonts[0]);
+     SetBkMode(dc, TRANSPARENT as i32);
+-    let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
+-    let of = SelectObject(dc, f_txt);
++    if glass && !bits.is_null() {
++        // Frosted: the same frame twice, over black and over white. Where the two differ the glass shows through, by
++        // exactly that much: icon shadows, text edges and the rim's anti-aliasing get their true partial alpha (a colour
++        // key turned them into dark boxes and halos). The black pass is the premultiplied colour DWM wants.
++        let mut wbits: *mut core::ffi::c_void = null_mut();
++        let mut bi: BITMAPINFO = zeroed();
++        bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: cr.right, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..zeroed() };
++        let wbmp = CreateDIBSection(wdc, &bi, DIB_RGB_COLORS, &mut wbits, null_mut(), 0);
++        let wdc2 = CreateCompatibleDC(wdc);
++        let wold = SelectObject(wdc2, wbmp);
++        let wof = SelectObject(wdc2, fonts[0]);
++        SetBkMode(wdc2, TRANSPARENT as i32);
++        mac_base(dc, cr, 0);
++        paint_body(dc, cr, fonts);
++        mac_base(wdc2, cr, rgb(255, 255, 255));
++        paint_body(wdc2, cr, fonts);
++        GdiFlush();
++        if !wbits.is_null() {
++            let n = (cr.right * h) as usize;
++            unmix(std::slice::from_raw_parts_mut(bits as *mut u32, n), std::slice::from_raw_parts(wbits as *const u32, n));
++        }
++        SelectObject(wdc2, wof);
++        SelectObject(wdc2, wold);
++        DeleteObject(wbmp);
++        DeleteDC(wdc2);
++    } else {
++        // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
++        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
++        paint_body(dc, cr, fonts);
++    }
++    BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
++    if mac() && !mb::on() {
++        dockfx::overlay(hwnd); // a bouncing icon, above the dock
++    }
++    SelectObject(dc, of);
++    SelectObject(dc, old);
++    DeleteObject(bmp);
++    DeleteDC(dc);
++    if BUSY.get() && mac() && !mb::on() {
++        // the Mac dock moves in step with the display: the next frame right after DWM's next refresh (75 Hz -> 75 fps),
++        // not on a 16 ms timer that really fires every 15.6 / 31.2 ms and stutters against the refresh
++        KillTimer(hwnd, 4);
++        dockfx::next_frame(hwnd);
++    } else if BUSY.get() {
++        SetTimer(hwnd, 4, 16, None); // next animation frame
++    } else {
++        KillTimer(hwnd, 4);
++    }
++    if mac() && !mb::on() {
++        dockfx::paint_took(t0);
++    }
++    EndPaint(hwnd, &ps);
++}
+ 
+-    'horiz: {
++/// The Mac dock's backing for one pass of the frosted paint: `base` (black or white) everywhere, the light rim on top.
++unsafe fn mac_base(dc: HDC, cr: RECT, base: u32) {
++    let h = cr.bottom;
++    fill(dc, cr, base, 0);
++    if mb::on() {
++        // the menu bar: plain glass with a faint hairline along its bottom
++        fill(dc, RECT { top: h - 1, ..cr }, mix(pal().bg, pal().text, 0.18), 0);
++        return;
++    }
++    // the rim follows DWM's rounded corners (8 px at 100 %, which clip the glass), as a rounded rectangle like macOS's dock
++    let r = sc(16);
++    fill(dc, cr, mix(pal().bg, pal().text, 0.30), r);
++    fill(dc, RECT { left: 1, top: 1, right: cr.right - 1, bottom: h - 1 }, base, r - 2);
++}
+ 
++/// Black pass `b` (in place) and white pass `w` of the same frame into premultiplied BGRA: alpha = 255 - (white - black).
++fn unmix(b: &mut [u32], w: &[u32]) {
++    for (p, &q) in b.iter_mut().zip(w) {
++        let d = |s: u32| ((q >> s) & 255).saturating_sub((*p >> s) & 255);
++        let a = 255 - (d(0) + d(8) + d(16)) / 3; // averaged: ClearType-less text still differs a little per channel
++        let c = |s: u32| ((*p >> s) & 255).min(a) << s;
++        *p = a << 24 | c(16) | c(8) | c(0);
++    }
++}
++
++/// The bar's contents (everything over the background), drawn into `dc`.
++unsafe fn paint_body(dc: HDC, cr: RECT, [f_txt, f_small, f_glyph, f_bold]: [HFONT; 4]) {
++    let h = cr.bottom;
+     if vert() {
+         paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+-        break 'horiz;
++        return;
+     }
+     let l = layout(cr.right);
+     let fg = GetForegroundWindow();
+@@ -2694,16 +2962,25 @@ unsafe fn paint(hwnd: HWND) {
+     let hot = HOT.get();
+     let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
+ 
+-    paint_lead(dc, &l, hot, f_glyph, cell);
++    let menu = mac() && mb::on();
++    if menu {
++        mb::paint_left(dc, &l, hot, top, bot, f_glyph, f_bold);
++    } else {
++        paint_lead(dc, &l, hot, f_glyph, cell);
++    }
+ 
+     // Start, pinned apps, open windows (center)
+-    BTNS.with_borrow(|btns| {
++    if !menu { BTNS.with_borrow(|btns| {
+         for (i, b) in btns.iter().enumerate() {
+             let x = l.btn_pos(i as i32);
+             let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
+             let act = b.wins.contains(&fg);
+             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
+             let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
++            if mac() {
++                mac_button(dc, b, i, r, mid, dockfx::mag(x + l.bw / 2), tp, act || att); // swells with the pointer's nearness
++                continue;
++            }
+             if th > 0.01 || ta > 0.01 || tp > 0.0 {
+                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
+             }
+@@ -2744,10 +3021,16 @@ unsafe fn paint(hwnd: HWND) {
+                 }
+             }
+         }
+-    });
++    }); }
++    if mac() && !menu {
++        paint_trash(dc, cr, mid, hot);
++        return;
++    }
+ 
+     // a hairline between the app buttons and the tray side
+-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
++    if !menu {
++        fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
++    }
+ 
+     // tray apps
+     glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
+@@ -2807,23 +3090,15 @@ unsafe fn paint(hwnd: HWND) {
+     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
+     let (tm, dt) = clock_texts();
++    if menu {
++        SelectObject(dc, f_txt);
++        text(dc, &format!("{dt}  {tm}"), cb, pal().text, DT_CENTER);
++        return;
++    }
+     SelectObject(dc, f_bold);
+     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+     SelectObject(dc, f_small);
+     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+-    }
+-
+-    BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
+-    SelectObject(dc, of);
+-    SelectObject(dc, old);
+-    DeleteObject(bmp);
+-    DeleteDC(dc);
+-    if BUSY.get() {
+-        SetTimer(hwnd, 4, 16, None); // next animation frame
+-    } else {
+-        KillTimer(hwnd, 4);
+-    }
+-    EndPaint(hwnd, &ps);
+ }
+ 
+ // ---------- input ----------
+@@ -3527,6 +3802,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+         POW_R | POW_S if left => power_click(h),
+         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
+         KEYB if left => fly::touch_keyboard(),
++        // the trash opens rust-explorer's Recycle Bin window (Explorer's without it)
++        TRASH if left => match winrust_common::file_manager() {
++            Some(rx) => drop(Command::new(rx).arg("--bin").spawn()),
++            None => open(&wide("shell:RecycleBinFolder")),
++        },
+         GEAR => style_menu(),
+         TAPP..=-900 => {
+             let slot = (h - TAPP) as usize;
+@@ -3550,6 +3830,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+             match (wins.first(), left) {
+                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
+                 (None, true) => lnk.iter().for_each(|l| {
++                    if let Some(p) = PINS.with_borrow(|p| p.iter().position(|x| x.lnk == *l)) {
++                        dockfx::launched(-(p as isize) - 1); // the Mac dock bounces it until its window shows
++                        InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
++                    }
+                     PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
+                     open(l)
+                 }),
+@@ -3601,8 +3885,9 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
+ /// Screen x of the middle of a bar element, for its tooltip and menus.
+ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
+     // along the bar: screen x for a bottom bar, screen y for a side bar
+-    (if vert() { 0 } else { bar_x_w().0 }) + match h {
++    (if vert() || mb::pop() { 0 } else { bar_x_w().0 }) + match h {
+         GEAR => l.gear_x + sc(GEAR_X.1 / 2),
++        TRASH => trash_x(bar_x_w().1) + mac_bw() / 2,
+         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
+         CLOCK => (l.clock.0 + l.clock.1) / 2,
+         SHOWDESK => l.clock.1 + sc(3),
+@@ -3617,6 +3902,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
+ }
+ 
+ unsafe fn bar_layout(hwnd: HWND) -> Layout {
++    if mb::pop() {
++        return mb::layout_now(); // a menu bar item was clicked: popups line up with it
++    }
+     let mut r: RECT = zeroed();
+     GetClientRect(hwnd, &mut r);
+     layout(if vert() { r.bottom } else { r.right })
+@@ -3666,8 +3954,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             let h = HOT.get();
+             if h != NONE && !fly::any_open() {
+                 let cx = tip_cx(&bar_layout(hwnd), h);
+-                // an app button with windows shows their live previews (#92), anything else its tip
+-                if !thumbs::show_preview(h, cx) {
++                if mac() && !mb::pop() {
++                    show_tip(dockfx::label(h), cx); // the Mac dock: the app's name over it, no previews
++                } else if !thumbs::show_preview(h, cx) {
++                    // an app button with windows shows their live previews (#92), anything else its tip
+                     thumbs::hide_preview();
+                     show_tip(tip_text(h), cx);
+                 }
+@@ -3694,11 +3984,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+         WM_TIMER if wp == 4 => {
+             InvalidateRect(hwnd, null(), 0);
+         }
++        dockfx::FRAME => {
++            InvalidateRect(hwnd, null(), 0);
++            UpdateWindow(hwnd); // paint now, in step with the refresh, not whenever the queue runs dry
++        }
+         WM_TIMER if wp == 5 => bar_step(hwnd),
+-        WIN_START => fly::toggle(fly::Kind::Start),
++        WIN_START => {
++            mb::set_pop(false); // Start rises from the dock
++            fly::toggle(fly::Kind::Start)
++        }
+         ALT_TAB => alt_tab(wp == 1),
+         WIN_NUM => win_num(wp),
+-        WIN_X => start_menu(),
++        WIN_X => {
++            mb::set_pop(false);
++            start_menu()
++        }
+         WIN_V => {
+             let (x, w) = bar_x_w();
+             hist::show(hwnd, x + w / 2);
+@@ -3753,6 +4053,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+         WM_MOUSEMOVE => {
+             let x = (lp & 0xffff) as i16 as i32;
+             let y = (lp >> 16) as i16 as i32;
++            mb::set_pop(false); // tooltips and popups go back to the dock
+             BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
+             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
+             if let Some(from) = moving {
+@@ -3764,10 +4065,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+             TrackMouseEvent(&mut tme);
++            if mac() {
++                dockfx::pointer(Some(x)); // the icons swell around the pointer: every move is a new frame
++                InvalidateRect(hwnd, null(), 0);
++            }
+             if HOT.replace(h) != h {
+                 hide_tip(hwnd);
+                 if h != NONE {
+-                    SetTimer(hwnd, 2, 450, None);
++                    SetTimer(hwnd, 2, if mac() { 60 } else { 450 }, None); // the Mac dock names an app at once
+                 }
+                 InvalidateRect(hwnd, null(), 0);
+             }
+@@ -3775,6 +4080,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+         WM_MOUSELEAVE => {
+             hide_tip(hwnd);
+             HOT.set(-1);
++            dockfx::pointer(None);
+             InvalidateRect(hwnd, null(), 0);
+         }
+         WM_MOUSEWHEEL => {
+@@ -3790,6 +4096,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+             let x = (lp & 0xffff) as i16 as i32;
+             let y = (lp >> 16) as i16 as i32;
++            mb::set_pop(false);
+             let h = hit(hwnd, x, y);
+             if msg == WM_LBUTTONDOWN {
+                 if let Some(button) = button_key(h) {
+@@ -3849,6 +4156,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             SHAppBarMessage(ABM_REMOVE, &mut ab);
+             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
+             second::release();
++            mb::release();
+             show_taskbar(OLD_STATE.get());
+             forget_taskbar_state();
+             DestroyWindow(HOST.replace(null_mut()));
+diff --git a/plugins/topbar/src/mb.rs b/plugins/topbar/src/mb.rs
+new file mode 100644
+index 0000000..8063c05
+--- /dev/null
++++ b/plugins/topbar/src/mb.rs
+@@ -0,0 +1,227 @@
++//! topbar: the Mac style's menu bar, a thin frosted strip across the top of the primary monitor. It holds the system side
++//! of the bar (style gear, the active app's name, tray icons, language, network / volume / battery, the clock); the dock
++//! at the bottom keeps only the apps and the trash.
++//! It is not a second implementation: layout(), hit() and paint_body() draw it while IN_MB is set, and clicks go through
++//! the bar's own click(). MB_POP tells the popups (pop_y, tip_cx) to open under it instead of over the dock.
++use super::*;
++
++thread_local! {
++    static IN_MB: Cell<bool> = const { Cell::new(false) };
++    static MB_POP: Cell<bool> = const { Cell::new(false) };
++    static WND: Cell<HWND> = const { Cell::new(null_mut()) };
++}
++
++const MB_H: i32 = 28;
++
++/// layout() / hit() / paint_body() are working for the menu bar now.
++pub(crate) fn on() -> bool {
++    IN_MB.get()
++}
++
++/// The last click came from the menu bar: what it opens goes under the menu bar.
++pub(crate) fn pop() -> bool {
++    mac() && MB_POP.get()
++}
++
++pub(crate) fn set_pop(v: bool) {
++    MB_POP.set(v);
++}
++
++pub(crate) fn height() -> i32 {
++    sc(MB_H)
++}
++
++/// Runs `f` as the menu bar.
++pub(crate) fn with<T>(f: impl FnOnce() -> T) -> T {
++    let was = IN_MB.replace(true);
++    let v = f();
++    IN_MB.set(was);
++    v
++}
++
++
++/// The layout of the menu bar (the whole screen width).
++pub(crate) unsafe fn layout_now() -> Layout {
++    with(|| layout(GetSystemMetrics(SM_CXSCREEN)))
++}
++
++/// Creates, moves or removes the menu bar for the current style. Called whenever the main bar is placed.
++pub(crate) unsafe fn sync() {
++    let w = WND.get();
++    if !mac() {
++        if !w.is_null() {
++            DestroyWindow(w);
++            WND.set(null_mut());
++        }
++        return;
++    }
++    let w = if w.is_null() {
++        let hi = GetModuleHandleW(null());
++        let class = wide("topbar_menu");
++        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
++        let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null());
++        WND.set(w);
++        w
++    } else {
++        w
++    };
++    apply_opacity(w);
++    SetWindowPos(w, HWND_TOPMOST, 0, 0, GetSystemMetrics(SM_CXSCREEN), height(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
++    InvalidateRect(w, null(), 0);
++}
++
++/// Hidden under a fullscreen window, like the dock.
++pub(crate) unsafe fn update(fullscreen: bool) {
++    let w = WND.get();
++    if w.is_null() {
++        return;
++    }
++    let shown = IsWindowVisible(w) != 0;
++    if fullscreen == shown {
++        if fullscreen {
++            ShowWindow(w, SW_HIDE);
++        } else {
++            SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
++        }
++    }
++}
++
++pub(crate) unsafe fn invalidate() {
++    let w = WND.get();
++    if !w.is_null() {
++        InvalidateRect(w, null(), 0);
++    }
++}
++
++pub(crate) unsafe fn release() {
++    let w = WND.take();
++    if !w.is_null() {
++        DestroyWindow(w);
++    }
++}
++
++thread_local! {
++    static LAST: RefCell<String> = const { RefCell::new(String::new()) }; // the app named before one of our own popups took the front
++}
++
++/// The name of the app in front. The bar's own popups (tray, calendar, menus) keep the name of the app under them.
++unsafe fn app_name() -> String {
++    let fg = GetForegroundWindow();
++    let mut pid = 0u32;
++    GetWindowThreadProcessId(fg, &mut pid);
++    if fg.is_null() || pid == std::process::id() {
++        return LAST.with_borrow(|l| l.clone());
++    }
++    let name = name_of(fg);
++    LAST.set(name.clone());
++    name
++}
++
++/// A window's app: its pin's name, else its program's own name, else the program file's.
++pub(crate) unsafe fn name_of(fg: HWND) -> String {
++    let pin = BTNS.with_borrow(|b| b.iter().find(|b| b.wins.contains(&fg)).and_then(|b| b.pin)).and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| wstr_of(&x.lnk))));
++    let exe = exe_of(fg);
++    if pin.is_none() {
++        if let Some(d) = description(&exe) {
++            return d;
++        }
++    }
++    let path = pin.unwrap_or(exe);
++    let stem = std::path::Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
++    if stem.eq_ignore_ascii_case("rust-explorer") {
++        return if BTNS.with_borrow(|b| b.iter().any(|b| b.wins.contains(&fg))) { "Files".into() } else { String::new() }; // the desktop
++    }
++    let mut c = stem.chars();
++    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
++}
++
++thread_local! {
++    static DESC: RefCell<(String, Option<String>)> = const { RefCell::new((String::new(), None)) }; // the last program asked
++}
++
++/// A program's own name ("Windows Terminal"), from its version resource; the last answer is kept.
++unsafe fn description(exe: &str) -> Option<String> {
++    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
++    if exe.is_empty() {
++        return None;
++    }
++    if let Some(v) = DESC.with_borrow(|d| (d.0 == exe).then(|| d.1.clone())) {
++        return v;
++    }
++    let w = wide(exe);
++    let n = GetFileVersionInfoSizeW(w.as_ptr(), null_mut());
++    let mut found = None;
++    if n > 0 {
++        let mut buf = vec![0u8; n as usize];
++        if GetFileVersionInfoW(w.as_ptr(), 0, n, buf.as_mut_ptr() as *mut _) != 0 {
++            let (mut p, mut len) = (null_mut(), 0u32);
++            // the first language / code page the file lists
++            if VerQueryValueW(buf.as_ptr() as *const _, wide(r"\VarFileInfo\Translation").as_ptr(), &mut p, &mut len) != 0 && len >= 4 {
++                let t = *(p as *const [u16; 2]);
++                let key = format!(r"\StringFileInfo\{:04x}{:04x}\FileDescription", t[0], t[1]);
++                if VerQueryValueW(buf.as_ptr() as *const _, wide(&key).as_ptr(), &mut p, &mut len) != 0 && len > 1 {
++                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p as *const u16, len as usize - 1)).trim().to_string();
++                    found = (!s.is_empty() && s.len() <= 40).then_some(s);
++                }
++            }
++        }
++    }
++    DESC.set((exe.to_string(), found.clone()));
++    found
++}
++
++/// The left end:the style gear (the menu bar's "system" menu) and the active app's name in bold.
++pub(crate) unsafe fn paint_left(dc: HDC, l: &Layout, hot: i32, top: i32, bot: i32, f_glyph: HFONT, f_bold: HFONT) {
++    let rc = RECT { left: l.gear_x, top, right: l.gear_x + sc(GEAR_X.1), bottom: bot };
++    glow(dc, GEAR, hot == GEAR, rc, pal().bg, pal().hover, sc(6));
++    SelectObject(dc, f_glyph);
++    text(dc, "\u{E713}", rc, pal().text, DT_CENTER);
++    let name = app_name();
++    if !name.is_empty() {
++        SelectObject(dc, f_bold);
++        text(dc, &name, RECT { left: rc.right + sc(10), top, right: l.apps.0 - sc(12), bottom: bot }, pal().text, DT_LEFT);
++    }
++}
++
++unsafe fn hit_at(hwnd: HWND, lp: LPARAM) -> i32 {
++    with(|| hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32))
++}
++
++unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++    match msg {
++        WM_PAINT => with(|| paint(hwnd)),
++        WM_ERASEBKGND => return 1,
++        WM_TIMER if wp == 4 => {
++            InvalidateRect(hwnd, null(), 0); // next animation frame
++        }
++        WM_MOUSEMOVE => {
++            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
++            TrackMouseEvent(&mut tme);
++            let h = hit_at(hwnd, lp);
++            if HOT.replace(h) != h {
++                InvalidateRect(hwnd, null(), 0);
++            }
++        }
++        WM_MOUSELEAVE => {
++            HOT.set(NONE);
++            InvalidateRect(hwnd, null(), 0);
++        }
++        WM_MOUSEWHEEL => {
++            add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 });
++            press(VOL_I);
++            InvalidateRect(hwnd, null(), 0);
++        }
++        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
++            let h = hit_at(hwnd, lp);
++            set_pop(true);
++            thumbs::hide_preview();
++            if h != NONE {
++                press(h);
++                click(h, msg == WM_LBUTTONDOWN, msg == WM_MBUTTONDOWN);
++            }
++            InvalidateRect(hwnd, null(), 0);
++        }
++        _ => return DefWindowProcW(hwnd, msg, wp, lp),
++    }
++    0
++}
+diff --git a/plugins/topbar/src/settings.rs b/plugins/topbar/src/settings.rs
+index 0ebdf58..1b5fa57 100644
+--- a/plugins/topbar/src/settings.rs
++++ b/plugins/topbar/src/settings.rs
+@@ -59,6 +59,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
+         Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石"),
+         Win98 => "Windows 98",
+         Win7 => "Windows 7",
++        Mac => "Mac",
+     }
+ }
+ 
+@@ -256,8 +257,23 @@ pub(crate) unsafe fn windows_page() {
+ }
+ 
+ /// Bar transparency from the colours page (the window is layered; 100 % = opaque).
++/// The Mac style is frosted instead: the window stays opaque and DWM blurs what is behind its clear pixels, tinted by the opacity.
+ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
+-    SetLayeredWindowAttributes(hwnd, 0, (255 * i18n::style::bar_opacity() as u32 / 100) as u8, LWA_ALPHA);
++    // only the main bar (class "topbar") paints with clear pixels; the bars on other monitors keep the plain opacity
++    let mut cls = [0u16; 16];
++    let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) as usize;
++    let main = matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "topbar" | "topbar_menu"); // and the Mac menu bar
++    let tint = if main { winrust_common::style::glass_tint() } else { None };
++    // DWM blurs only behind a window that is not layered: the frosted bar drops WS_EX_LAYERED, the others keep it
++    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
++    let want = if tint.is_some() { ex & !(WS_EX_LAYERED as isize) } else { ex | WS_EX_LAYERED as isize };
++    if want != ex {
++        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
++    }
++    winrust_common::style::set_glass(hwnd, tint);
++    if tint.is_none() {
++        SetLayeredWindowAttributes(hwnd, 0, (255 * i18n::style::bar_opacity() as u32 / 100) as u8, LWA_ALPHA);
++    }
+ }
+ 
+ /// The user's own look: every colour of the bar and the WinRust windows, and the bar's transparency. Each colour opens

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run Hermes under macOS sandbox-exec, confining project file read/write for
+# Hermes and all child processes to the directory you launch it from, with
+# minimal runtime exceptions needed for Hermes/Python to start.
+# Usage: cd /path/to/project && hermes-here [hermes args...]
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "hermes-here currently uses macOS sandbox-exec and must be run on macOS." >&2
+  exit 1
+fi
+
+if ! command -v sandbox-exec >/dev/null 2>&1; then
+  echo "sandbox-exec not found." >&2
+  exit 1
+fi
+
+HERMES_BIN="${HERMES_BIN:-$(command -v hermes || true)}"
+if [[ -z "$HERMES_BIN" ]]; then
+  # Common install path used by Hermes' installer.
+  HERMES_BIN="$HOME/.hermes/hermes-agent/venv/bin/hermes"
+fi
+if [[ ! -x "$HERMES_BIN" ]]; then
+  echo "Hermes executable not found. Set HERMES_BIN=/path/to/hermes or install Hermes." >&2
+  exit 1
+fi
+
+# Resolve paths without requiring GNU coreutils.
+resolve_path() {
+  python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+PROJECT_DIR="${HERMES_SANDBOX_DIR:-$PWD}"
+PROJECT_DIR="$(resolve_path "$PROJECT_DIR")"
+HERMES_BIN="$(resolve_path "$HERMES_BIN")"
+HERMES_VENV_DIR="$(resolve_path "$(dirname "$HERMES_BIN")/..")"
+HERMES_SRC_DIR="$(resolve_path "$(dirname "$HERMES_BIN")/../..")"
+HERMES_HOME_DIR="$(resolve_path "${HERMES_HOME:-$HOME/.hermes}")"
+UV_PYTHON_DIR="$(resolve_path "$HOME/.local/share/uv/python")"
+
+PROFILE_FILE="$(mktemp -t hermes-here-sandbox.XXXXXX.sb)"
+trap 'rm -f "$PROFILE_FILE"' EXIT
+
+cat >"$PROFILE_FILE" <<EOF
+(version 1)
+
+; Start from a deny-default sandbox.
+(deny default)
+
+; Basic capabilities Hermes/Python need to run and talk to model APIs.
+(allow process*)
+(allow sysctl*)
+(allow mach-lookup)
+(allow network*)
+(allow system-socket)
+
+; Metadata/stat on arbitrary paths is needed by macOS/Python runtime; content
+; reads remain restricted by the file-read* rules below.
+(allow file-read-metadata)
+
+; Read system libraries, shells, interpreters, certificates, devices, and user
+; shell startup files.
+(allow file-read*
+  (literal "/")
+  (subpath "/bin")
+  (subpath "/sbin")
+  (subpath "/usr")
+  (subpath "/System")
+  (subpath "/Library")
+  (subpath "/opt/homebrew")
+  (subpath "/private")
+  (subpath "/dev")
+  (literal "$HOME/.zshrc")
+  (literal "$HOME/.zprofile")
+  (literal "$HOME/.bashrc")
+  (literal "$HOME/.bash_profile"))
+
+; Hermes runtime: read config/auth/source/venv; write only state/log/cache.
+; This is the deliberate exception to "project only" so Hermes can boot.
+(allow file-read* (subpath "$HERMES_HOME_DIR"))
+(allow file-read* (subpath "$HERMES_SRC_DIR"))
+(allow file-read* (subpath "$HERMES_VENV_DIR"))
+(allow file-read* (subpath "$UV_PYTHON_DIR"))
+(allow file-write* (subpath "$HERMES_HOME_DIR/sessions"))
+(allow file-write* (subpath "$HERMES_HOME_DIR/logs"))
+(allow file-write* (subpath "$HERMES_HOME_DIR/cache"))
+(allow file-write* (subpath "$HERMES_HOME_DIR/audio_cache"))
+(allow file-write* (subpath "$HERMES_HOME_DIR/tmp"))
+
+; The folder you are currently "looking at": full read/write here.
+(allow file-read* (subpath "$PROJECT_DIR"))
+(allow file-write* (subpath "$PROJECT_DIR"))
+
+; Temporary files and macOS per-user temp dirs.
+(allow file-read* file-write*
+  (subpath "/tmp")
+  (subpath "/private/tmp")
+  (subpath "/private/var/folders"))
+EOF
+
+cd "$PROJECT_DIR"
+exec sandbox-exec -f "$PROFILE_FILE" "$HERMES_BIN" "$@"

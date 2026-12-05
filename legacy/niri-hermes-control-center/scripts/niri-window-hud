@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+info="$(niri msg focused-window 2>/dev/null || true)"
+[[ -z "$info" ]] && info="No focused window"
+summary="$(printf '%s\n' "$info" | grep -E 'Window ID|Title:|App ID:|Is floating|PID:|Workspace ID:' | sed 's/^  //' | sed -n '1,8p')"
+[[ -z "$summary" ]] && summary="$info"
+
+if command -v notify-send >/dev/null 2>&1; then
+  notify-send -a "Niri Window" "Focused window" "$summary" >/dev/null 2>&1 || true
+fi
+printf '%s\n' "$summary"
