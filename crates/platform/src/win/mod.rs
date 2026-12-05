@@ -30,10 +30,10 @@ use windows_sys::Win32::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext},
         Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW,
-            PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-            ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-            WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GW_HWNDPREV, GetMessageW, GetWindow, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow,
+            TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+            WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
@@ -43,6 +43,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3; // in windows-sys' Controls feature, which no
 const SNAPSHOT: u32 = WM_APP + 2;
 const TICK: usize = 1;
 const DEMO: usize = 2;
+const RAISE: usize = 3;
 
 /// The system's language tag ("ko-KR").
 #[must_use]
@@ -147,6 +148,7 @@ pub fn run(island: Island, demo: bool) {
     unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     spawn_pacer();
     spawn_reader(hwnd as usize);
+    unsafe { SetTimer(hwnd, RAISE, 1_000, None) };
     if demo {
         unsafe { SetTimer(hwnd, DEMO, 2_500, None) };
     }
@@ -214,7 +216,17 @@ impl App {
         self.start.elapsed().as_millis() as u64
     }
 
+    /// Back above the other topmost bars: WinRust's menu bar raises itself when the front window changes.
+    fn raise(&self) {
+        unsafe {
+            if !GetWindow(self.hwnd, GW_HWNDPREV).is_null() {
+                SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+
     fn event(&mut self, e: AppEvent) {
+        self.raise();
         let effects = self.island.event(e);
         for fx in effects {
             run_effect(fx, self.island.config.island.dismiss_shown.unwrap_or(false));
@@ -339,8 +351,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 a.last = s.clone();
                 let now_ms = a.now();
                 a.event(AppEvent::SnapshotUpdated { snapshot: s, now_ms });
-                // stay above the other topmost bars (WinRust's menu bar, the taskbar)
-                unsafe { SetWindowPos(a.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
             })
         }
         WM_MOUSEMOVE => with(|a| {
@@ -377,6 +387,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let now_ms = a.now();
             a.event(AppEvent::Tick { now_ms });
         }),
+        WM_TIMER if wp == RAISE => with(|a| a.raise()),
         WM_TIMER if wp == DEMO => with(|a| {
             unsafe { SetTimer(hwnd, DEMO, 12_000, None) };
             if a.demo {
