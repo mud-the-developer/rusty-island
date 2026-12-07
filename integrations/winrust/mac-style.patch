@@ -711,7 +711,7 @@ index 0710977..f67446c 100644
                          let store = wstr(&app.1).starts_with("shell:");
                          text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
 diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
-index f70b9d0..bcc015d 100644
+index f70b9d0..c0e21bf 100644
 --- a/plugins/topbar/src/main.rs
 +++ b/plugins/topbar/src/main.rs
 @@ -31,6 +31,8 @@ mod shot;
@@ -1457,7 +1457,39 @@ index f70b9d0..bcc015d 100644
  }
  
  // ---------- input ----------
-@@ -3527,6 +3885,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+@@ -2957,8 +3315,12 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
+     let (wins, pin, bicon) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin, b.icon)).unwrap_or((vec![], None, null_mut())));
+     let exe = wins.first().map(|&w| exe_of(w)).unwrap_or_default();
+     let (lnk, picon) = pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| (wstr_of(&x.lnk), x.icon)))).unwrap_or_default();
+-    let launch = if lnk.is_empty() { exe.clone() } else { lnk.clone() };
++    // an app installed from the browser: its Start menu shortcut opens and pins it (brave.exe alone is the browser)
++    let web = wins.first().map(|&w| win_aumid(w)).filter(|id| is_web_app(id));
++    let web_lnk = web.as_deref().and_then(|id| web_app_lnk(id)).unwrap_or_default();
++    let launch = if !lnk.is_empty() { lnk.clone() } else if !web_lnk.is_empty() { web_lnk.clone() } else { exe.clone() };
+     let stem = std::path::Path::new(&launch).file_stem().unwrap_or_default().to_string_lossy().to_string();
++    let stem = web.as_deref().and_then(|id| web_app(id).0).unwrap_or(stem);
+     let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
+     let sub = match (wins.len(), pin.is_some()) {
+         (0, _) => t!("Закреплено · не запущено", "Pinned · not running", ja: "固定済み · 未起動", pt: "Fixado · não está em execução", zh: "已固定 · 未运行").to_string(),
+@@ -3016,6 +3378,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
+                 // by path, not by the index seen when the menu opened: PINS may have changed meanwhile
+                 match PINS.with_borrow(|p| p.iter().position(|x| !lnk.is_empty() && wstr_of(&x.lnk) == lnk)) {
+                     Some(p) => unpin(p),
++                    None if lnk.is_empty() && !web_lnk.is_empty() => pin_exe(&web_lnk, ""),
+                     None if lnk.is_empty() => pin_exe(&exe, &proc_args(first_pid)),
+                     None => {}
+                 }
+@@ -3185,7 +3548,8 @@ unsafe fn pin_exe(path: &str, args: &str) {
+             let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
+         }
+         let icon = lnk_icon(&lnk, exe);
+-        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon }));
++        let aumid = lnk_aumid(&lnk).to_lowercase(); // a web app's shortcut carries the id its windows have
++        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid, icon }));
+     }
+ }
+ 
+@@ -3527,6 +3891,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
          POW_R | POW_S if left => power_click(h),
          POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
          KEYB if left => fly::touch_keyboard(),
@@ -1469,7 +1501,7 @@ index f70b9d0..bcc015d 100644
          GEAR => style_menu(),
          TAPP..=-900 => {
              let slot = (h - TAPP) as usize;
-@@ -3550,6 +3913,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+@@ -3550,6 +3919,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
              match (wins.first(), left) {
                  // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                  (None, true) => lnk.iter().for_each(|l| {
@@ -1480,7 +1512,7 @@ index f70b9d0..bcc015d 100644
                      PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
                      open(l)
                  }),
-@@ -3601,8 +3968,9 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
+@@ -3601,8 +3974,9 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
  /// Screen x of the middle of a bar element, for its tooltip and menus.
  unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
      // along the bar: screen x for a bottom bar, screen y for a side bar
@@ -1491,7 +1523,7 @@ index f70b9d0..bcc015d 100644
          SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
          CLOCK => (l.clock.0 + l.clock.1) / 2,
          SHOWDESK => l.clock.1 + sc(3),
-@@ -3617,6 +3985,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
+@@ -3617,6 +3991,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
  }
  
  unsafe fn bar_layout(hwnd: HWND) -> Layout {
@@ -1501,7 +1533,7 @@ index f70b9d0..bcc015d 100644
      let mut r: RECT = zeroed();
      GetClientRect(hwnd, &mut r);
      layout(if vert() { r.bottom } else { r.right })
-@@ -3666,8 +4037,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3666,8 +4043,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              let h = HOT.get();
              if h != NONE && !fly::any_open() {
                  let cx = tip_cx(&bar_layout(hwnd), h);
@@ -1514,7 +1546,7 @@ index f70b9d0..bcc015d 100644
                      thumbs::hide_preview();
                      show_tip(tip_text(h), cx);
                  }
-@@ -3694,11 +4067,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3694,11 +4073,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_TIMER if wp == 4 => {
              InvalidateRect(hwnd, null(), 0);
          }
@@ -1538,7 +1570,7 @@ index f70b9d0..bcc015d 100644
          WIN_V => {
              let (x, w) = bar_x_w();
              hist::show(hwnd, x + w / 2);
-@@ -3753,6 +4136,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3753,6 +4142,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_MOUSEMOVE => {
              let x = (lp & 0xffff) as i16 as i32;
              let y = (lp >> 16) as i16 as i32;
@@ -1546,7 +1578,7 @@ index f70b9d0..bcc015d 100644
              BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
              let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
              if let Some(from) = moving {
-@@ -3764,10 +4148,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3764,10 +4154,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
              let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
              TrackMouseEvent(&mut tme);
@@ -1562,7 +1594,7 @@ index f70b9d0..bcc015d 100644
                  }
                  InvalidateRect(hwnd, null(), 0);
              }
-@@ -3775,6 +4163,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3775,6 +4169,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_MOUSELEAVE => {
              hide_tip(hwnd);
              HOT.set(-1);
@@ -1570,7 +1602,7 @@ index f70b9d0..bcc015d 100644
              InvalidateRect(hwnd, null(), 0);
          }
          WM_MOUSEWHEEL => {
-@@ -3790,6 +4179,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3790,6 +4185,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
              let x = (lp & 0xffff) as i16 as i32;
              let y = (lp >> 16) as i16 as i32;
@@ -1578,7 +1610,7 @@ index f70b9d0..bcc015d 100644
              let h = hit(hwnd, x, y);
              if msg == WM_LBUTTONDOWN {
                  if let Some(button) = button_key(h) {
-@@ -3849,6 +4239,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3849,6 +4245,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              SHAppBarMessage(ABM_REMOVE, &mut ab);
              set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
              second::release();
@@ -1586,7 +1618,7 @@ index f70b9d0..bcc015d 100644
              show_taskbar(OLD_STATE.get());
              forget_taskbar_state();
              DestroyWindow(HOST.replace(null_mut()));
-@@ -3915,8 +4306,9 @@ fn main() {
+@@ -3915,8 +4312,9 @@ fn main() {
          SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
          SetProcessDPIAware();
          let dc = GetDC(null_mut());
@@ -1597,7 +1629,7 @@ index f70b9d0..bcc015d 100644
          SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()));
          load_pins();
          fly::init(GetModuleHandleW(null()));
-@@ -4033,6 +4425,15 @@ mod pin_match_tests {
+@@ -4033,6 +4431,15 @@ mod pin_match_tests {
  
  #[cfg(test)]
  mod tests {
