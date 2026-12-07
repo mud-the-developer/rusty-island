@@ -23,6 +23,9 @@ pub struct Island {
     pub dismiss_shown: Option<bool>,
     /// The text size in the open island, in pixels at 100 %.
     pub font_px: f32,
+    /// How much bigger than the display's scale the notch is drawn (1.25 = 125 %). Unset on Windows: WinRust's UI
+    /// scale (Settings > Size > Scale), so the notch stays as tall as the Mac menu bar.
+    pub scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -40,7 +43,7 @@ impl Default for Config {
 
 impl Default for Island {
     fn default() -> Self {
-        Self { top: 0, dismiss_shown: None, font_px: 13.0 }
+        Self { top: 0, dismiss_shown: None, font_px: 13.0, scale: None }
     }
 }
 

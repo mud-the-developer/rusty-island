@@ -127,7 +127,7 @@ pub fn run(island: Island, demo: bool) {
     }
     WND.store(hwnd, Relaxed);
     let mut island = island;
-    island.set_scale(unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0);
+    island.set_scale(scale_of(hwnd, &island.config));
     let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
     APP.with_borrow_mut(|a| {
         *a = Some(App {
@@ -402,7 +402,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let now_ms = a.now();
             a.event(AppEvent::Tick { now_ms });
         }),
-        WM_TIMER if wp == RAISE => with(|a| a.raise()),
+        WM_TIMER if wp == RAISE => with(|a| {
+            let s = scale_of(hwnd, &a.island.config);
+            if (s - a.island.scale()).abs() > f32::EPSILON {
+                a.island.set_scale(s); // WinRust's UI scale was changed
+                a.island.frame(16.0);
+                a.present();
+            }
+            a.raise();
+        }),
         WM_TIMER if wp == RAISE_SOON => with(|a| {
             unsafe { KillTimer(hwnd, RAISE_SOON) };
             a.raise();
@@ -419,7 +427,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }),
         WM_DPICHANGED | WM_DISPLAYCHANGE => with(|a| {
-            a.island.set_scale(unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0);
+            a.island.set_scale(scale_of(hwnd, &a.island.config));
             a.island.frame(16.0);
             a.present();
         }),
@@ -442,4 +450,19 @@ impl Drop for App {
             DeleteDC(self.dc);
         }
     }
+}
+
+/// The window's DPI scale times the island's own: the config's `scale`, else WinRust's UI scale.
+fn scale_of(hwnd: HWND, config: &island_core::config::Config) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    dpi * config.island.scale.unwrap_or_else(winrust_ui_scale).clamp(0.5, 3.0)
+}
+
+/// `%ProgramData%\WinRust\ui-scale.txt` (a percent), as WinRust's size page writes it; 1.0 without it.
+fn winrust_ui_scale() -> f32 {
+    std::env::var_os("ProgramData")
+        .and_then(|p| std::fs::read_to_string(std::path::Path::new(&p).join("WinRust").join("ui-scale.txt")).ok())
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| (100.0..=200.0).contains(v))
+        .map_or(1.0, |v| v / 100.0)
 }
