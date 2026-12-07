@@ -1,9 +1,9 @@
 diff --git a/MAC-STYLE.md b/MAC-STYLE.md
 new file mode 100644
-index 0000000..f8d7b0b
+index 0000000000000000000000000000000000000000..5b46d44a06c0af226c1660bed605a0cdf2299fe4
 --- /dev/null
 +++ b/MAC-STYLE.md
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,55 @@
 +# WinRust Mac style (fork)
 +
 +[Lemxy/WinRust](https://github.com/Lemxy/WinRust) v0.8.0에 macOS 느낌의 **Mac** 스타일을 직접 만들어 넣은 포크입니다.
@@ -30,6 +30,12 @@ index 0000000..f8d7b0b
 +  - 고정 앱을 실행하면 창이 뜰 때까지 아이콘이 독 위로 튀어 오릅니다.
 +  - 아이콘은 크게 불러온 뒤 GDI+ bicubic으로 부드럽게 축소해서 그립니다.
 +  - 애니메이션 프레임은 `DwmFlush`로 화면 갱신에 맞춥니다(75 Hz → 75 fps).
++- **유리 아이콘 타일** (`plugins/topbar/src/glassfx.rs`): 독의 아이콘마다 [glass-design](https://github.com/mud-the-developer/glass-design)의
++  Optical Glass 타일을 깔고, 아이콘은 그 위에 선명하게 그립니다.
++  - 배경: 독 뒤의 바탕화면을 독만 뺀 채(`WDA_EXCLUDEFROMCAPTURE`) 한 번 캡처하고, DWM 아크릴처럼 흐리게 해서 색을 입힙니다.
++    독이 움직이거나 배경화면이 바뀔 때만 다시 캡처합니다.
++  - 타일: 가장자리에서 배경이 굴절되고, 두께만큼 안쪽 음영이 지고, 빛 방향을 따라 림과 하이라이트가 생기고, 접지 그림자가 깔립니다.
++    렌더한 타일은 크기별로 캐시합니다.
 +- **작업 영역**: 최대화한 창은 메뉴바와 독 사이 공간만 씁니다.
 +  rust-explorer 바탕화면도 같은 영역을 따릅니다(`plugins/rust-explorer/src/main.rs`).
 +
@@ -54,7 +60,7 @@ index 0000000..f8d7b0b
 +원본과 같이 MIT 또는 Apache-2.0입니다([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
 +원본 저작권은 Lemxy에게 있습니다.
 diff --git a/README.md b/README.md
-index 93ad001..2d443bf 100644
+index 93ad0018b3eb7dc06b96662a0bb678176da58b50..2d443bfa46e37c83b5185d5a7a25b7838f272c17 100644
 --- a/README.md
 +++ b/README.md
 @@ -1,3 +1,8 @@
@@ -89,7 +95,7 @@ delta 36
 scmZ4O_sC_#RhG@X>>K$fZx&add|Os>@;xy*CQa+j<r0;=%(c8+020j%!T<mO
 
 diff --git a/common/Cargo.toml b/common/Cargo.toml
-index 0580efc..8c1b6c6 100644
+index 0580efca31d4c16844576669900de1b6d6c62605..8c1b6c640528ec474bdb9bd65ea71a267514fd6e 100644
 --- a/common/Cargo.toml
 +++ b/common/Cargo.toml
 @@ -5,4 +5,4 @@ edition = "2024"
@@ -99,7 +105,7 @@ index 0580efc..8c1b6c6 100644
 -windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 +windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 diff --git a/common/src/style.rs b/common/src/style.rs
-index a445dad..d2a5e33 100644
+index a445dada497c0f50d6e3fe8c710f3d16d48f5ebd..d2a5e3383bb39f3bdd4f07a048d16b3641dfc27e 100644
 --- a/common/src/style.rs
 +++ b/common/src/style.rs
 @@ -16,9 +16,10 @@ pub enum Style {
@@ -272,7 +278,7 @@ index a445dad..d2a5e33 100644
      std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("icon-size.txt"))
  }
 diff --git a/plugins/rust-explorer/src/main.rs b/plugins/rust-explorer/src/main.rs
-index 9fcd262..372fb7e 100644
+index 9fcd26245d8440f10e3dbaa1b6f968304a582a5c..372fb7e689c9b3f165220dd41f735529b7c7c223 100644
 --- a/plugins/rust-explorer/src/main.rs
 +++ b/plugins/rust-explorer/src/main.rs
 @@ -104,6 +104,7 @@ fn saved_place() -> Option<(bool, RECT)> {
@@ -404,7 +410,7 @@ index 9fcd262..372fb7e 100644
              assert_eq!(super::fill_src(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
 diff --git a/plugins/topbar/src/dockfx.rs b/plugins/topbar/src/dockfx.rs
 new file mode 100644
-index 0000000..7cd9d38
+index 0000000000000000000000000000000000000000..7cd9d38b84d7a27b14190a2590a4d0d1c09fe9d2
 --- /dev/null
 +++ b/plugins/topbar/src/dockfx.rs
 @@ -0,0 +1,289 @@
@@ -698,7 +704,7 @@ index 0000000..7cd9d38
 +    }
 +}
 diff --git a/plugins/topbar/src/fly.rs b/plugins/topbar/src/fly.rs
-index 0710977..f67446c 100644
+index 07109775239fd0919581919e548e18c51e1beec5..f67446c163685c56bcf3d73a9344ed92bee29451 100644
 --- a/plugins/topbar/src/fly.rs
 +++ b/plugins/topbar/src/fly.rs
 @@ -2042,7 +2042,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
@@ -710,20 +716,446 @@ index 0710977..f67446c 100644
                          }
                          let store = wstr(&app.1).starts_with("shell:");
                          text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
+diff --git a/plugins/topbar/src/glassfx.rs b/plugins/topbar/src/glassfx.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..487697b010a2fcf8c364959e16eecb47ae1f83b4
+--- /dev/null
++++ b/plugins/topbar/src/glassfx.rs
+@@ -0,0 +1,419 @@
++//! topbar: Optical Glass tiles under the Mac dock's icons, after the glass-design skill's Optical material
++//! (github.com/mud-the-developer/glass-design, `tools/render_materials.py`): the tile samples the scene behind it
++//! through a curved edge, veils it lightly, shades its thickness, and catches the light on a rim that changes around the
++//! contour; the icon is drawn sharp on top.
++//!
++//! The scene is what the dock's frosted glass shows: the desktop behind the dock (the Mac dock keeps its strip of the
++//! screen, so no window is ever there), captured once with the dock left out of the capture, then blurred and tinted as
++//! DWM's acrylic does. It is captured again when the dock moves or the wallpaper changes.
++use super::*;
++
++/// The Optical preset of glass-design's `references/presets.json` (lengths are fractions of the tile's side).
++struct Preset {
++    transmission: f32,
++    opacity: f32,
++    refraction: f32,
++    tint: [f32; 3],
++    rim_thickness: f32,
++    rim_luminance: f32,
++    shading: f32,
++    specular: f32,
++    light: f32,
++    roughness: f32,
++    corner: f32,
++    softness: f32,
++}
++
++const OPTICAL: Preset = Preset {
++    transmission: 0.95,
++    opacity: 0.24,
++    refraction: 0.145,
++    tint: hex(0x243F59),
++    rim_thickness: 0.012,
++    rim_luminance: 0.72,
++    shading: 0.32,
++    specular: 0.47,
++    light: 224.0,
++    roughness: 0.30,
++    corner: 0.22,
++    softness: 0.051,
++};
++const WHITE: [f32; 3] = hex(0xFCFEFF);
++const CAST: [f32; 3] = hex(0x182934);
++const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
++const SHADOW_CUTOFF: f32 = 1.0 / 1024.0;
++
++const fn hex(c: u32) -> [f32; 3] {
++    [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
++}
++
++type C = [f32; 3];
++
++fn mix(a: C, b: C, t: f32) -> C {
++    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
++}
++fn scale(a: C, k: f32) -> C {
++    [a[0] * k, a[1] * k, a[2] * k]
++}
++fn luma(a: C) -> f32 {
++    a[0] * LUMA[0] + a[1] * LUMA[1] + a[2] * LUMA[2]
++}
++fn bell(x: f32, spread: f32) -> f32 {
++    (-0.5 * (x / spread) * (x / spread)).exp()
++}
++fn smooth(t: f32) -> f32 {
++    let t = t.clamp(0.0, 1.0);
++    t * t * (3.0 - 2.0 * t)
++}
++
++/// A picture in sRGB, three bytes a pixel.
++pub(crate) struct Img {
++    w: i32,
++    h: i32,
++    px: Vec<[u8; 3]>,
++}
++
++impl Img {
++    /// Bilinear sample at (x, y), clamped to the picture.
++    fn at(&self, x: f32, y: f32) -> C {
++        let x = x.clamp(0.0, (self.w - 1) as f32);
++        let y = y.clamp(0.0, (self.h - 1) as f32);
++        let (i, j) = (x.floor() as i32, y.floor() as i32);
++        let (u, v) = (x - i as f32, y - j as f32);
++        let (i1, j1) = ((i + 1).min(self.w - 1), (j + 1).min(self.h - 1));
++        let tap = |c: i32, r: i32| {
++            let p = self.px[(r * self.w + c) as usize];
++            [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]
++        };
++        mix(mix(tap(i, j), tap(i1, j), u), mix(tap(i, j1), tap(i1, j1), u), v)
++    }
++
++    /// Gaussian-like blur of radius `r` (three box passes each way).
++    fn blurred(&self, r: f32) -> Img {
++        let b = r.round().max(1.0) as i32;
++        let (w, h) = (self.w, self.h);
++        let mut cur: Vec<[f32; 3]> = self.px.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
++        let mut tmp = cur.clone();
++        for _ in 0..3 {
++            for (len, n, stride, step) in [(w, h, w, 1), (h, w, 1, w)] {
++                for line in 0..n {
++                    let base = line * stride;
++                    let idx = |k: i32| (base + k.clamp(0, len - 1) * step) as usize;
++                    let mut sum = [0f32; 3];
++                    for k in -b..=b {
++                        let p = cur[idx(k)];
++                        sum = [sum[0] + p[0], sum[1] + p[1], sum[2] + p[2]];
++                    }
++                    let n2 = (2 * b + 1) as f32;
++                    for k in 0..len {
++                        tmp[idx(k)] = [sum[0] / n2, sum[1] / n2, sum[2] / n2];
++                        let (out, inn) = (cur[idx(k - b)], cur[idx(k + b + 1)]);
++                        sum = [sum[0] - out[0] + inn[0], sum[1] - out[1] + inn[1], sum[2] - out[2] + inn[2]];
++                    }
++                }
++                std::mem::swap(&mut cur, &mut tmp);
++            }
++        }
++        Img { w, h, px: cur.iter().map(|p| [p[0].round() as u8, p[1].round() as u8, p[2].round() as u8]).collect() }
++    }
++}
++
++/// The scene behind the dock's icons: the dock's own glass (`face`) and its broad light (`ambient`), dock-local pixels.
++pub(crate) struct Scene {
++    face: Img,
++    ambient: Img,
++}
++
++impl Scene {
++    /// From the desktop behind the dock: blurred and tinted as the dock's acrylic (`tint` straight sRGB, `alpha` its
++    /// coverage), and its ambient light for tiles about `side` pixels big.
++    pub(crate) fn new(behind: Img, blur: f32, tint: C, alpha: f32, side: f32) -> Scene {
++        let mut face = behind.blurred(blur);
++        for p in face.px.iter_mut() {
++            let c = mix([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0], tint, alpha);
++            *p = [(c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8];
++        }
++        let ambient = face.blurred(0.27 * side);
++        Scene { face, ambient }
++    }
++
++    /// The direction toward the light around a box (glass-design's `scene_light`), else the preset's.
++    fn light(&self, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
++        let rx = (0.73 * w).min(cx).min((self.face.w - 1) as f32 - cx);
++        let ry = (0.73 * h).min(cy).min((self.face.h - 1) as f32 - cy);
++        let (mut total, mut vx, mut vy) = (0.0, 0.0, 0.0);
++        for k in 0..24 {
++            let a = k as f32 * std::f32::consts::TAU / 24.0;
++            let (ux, uy) = (a.cos(), a.sin());
++            let l = luma(self.face.at(cx + rx * ux, cy + ry * uy)) + luma(self.face.at(cx + 0.84 * rx * ux, cy + 0.84 * ry * uy));
++            total += l;
++            vx += l * ux;
++            vy += l * uy;
++        }
++        if total > 0.0 && vx.hypot(vy) > 0.025 * total && rx > 0.0 && ry > 0.0 {
++            let (gx, gy) = (vx / rx, vy / ry);
++            let m = gx.hypot(gy);
++            if m > 0.0 {
++                return (gx / m, gy / m);
++            }
++        }
++        let a = OPTICAL.light.to_radians();
++        (a.cos(), a.sin())
++    }
++}
++
++/// A finished tile with its contact shadow: premultiplied BGRA, placed at (x, y) on the dock.
++pub(crate) struct Tile {
++    pub(crate) x: i32,
++    pub(crate) y: i32,
++    pub(crate) w: i32,
++    pub(crate) h: i32,
++    pub(crate) px: Vec<u32>,
++}
++
++/// Renders the Optical tile for the square of side `side` centred at (cx, cy) on the dock.
++pub(crate) fn tile(scene: &Scene, cx: f32, cy: f32, side: f32) -> Tile {
++    let p = &OPTICAL;
++    let (w, h) = (side.round().max(4.0) as i32, side.round().max(4.0) as i32);
++    let (x0, y0) = ((cx - w as f32 / 2.0).round() as i32, (cy - h as f32 / 2.0).round() as i32);
++    let short = w.min(h) as f32;
++    let radius = p.corner * short;
++    let (bcx, bcy) = (x0 as f32 + (w - 1) as f32 / 2.0, y0 as f32 + (h - 1) as f32 / 2.0);
++    let (lx, ly) = scene.light(bcx, bcy, w as f32, h as f32);
++    let rim_size = p.rim_thickness * short;
++    let softness = p.softness * short;
++    let (shade, rough) = (p.shading, p.roughness);
++    let lobe = 2.8 - 2.0 * rough;
++    let (spread, offset, strength) = (softness.max(0.65), 0.29 * softness, shade * 0.10);
++    let pad = if strength > SHADOW_CUTOFF { (offset + spread * (2.0 * (strength / SHADOW_CUTOFF).ln()).sqrt()).ceil() as i32 } else { 0 };
++    let depth = |x: f32, y: f32| {
++        let qx = (x - bcx).abs() - (w as f32 / 2.0 - radius);
++        let qy = (y - bcy).abs() - (h as f32 / 2.0 - radius);
++        radius - qx.max(0.0).hypot(qy.max(0.0)) - qx.max(qy).min(0.0)
++    };
++    // the scene at the light and at the far side, for the reflections' colour
++    let light = scene.ambient.at(bcx + lx * 0.73 * w as f32, bcy + ly * 0.73 * h as f32);
++    let fill = scene.ambient.at(bcx - lx * 0.76 * w as f32, bcy - ly * 0.76 * h as f32);
++    let (light_luma, fill_luma) = (luma(light), luma(fill));
++    let limit = short * p.refraction;
++    let rim_coverage = (2.0 * rim_size).min(1.0);
++
++    let (tw, th) = (w + 2 * pad, h + 2 * pad);
++    let mut px = vec![0u32; (tw * th) as usize];
++    for ty in 0..th {
++        for tx in 0..tw {
++            let (x, y) = ((x0 - pad + tx) as f32, (y0 - pad + ty) as f32);
++            let dep = depth(x, y);
++            let (mut nx, mut ny) = (0.5 * (depth(x - 1.0, y) - depth(x + 1.0, y)), 0.5 * (depth(x, y - 1.0) - depth(x, y + 1.0)));
++            let norm = nx.hypot(ny).max(1e-6);
++            nx /= norm;
++            ny /= norm;
++            let facing = (nx * lx + ny * ly).clamp(-1.0, 1.0);
++            let favor = (0.5 + 0.5 * facing).powf(lobe);
++            let shadow = bell(dep + offset, spread) * (strength * (0.38 + 0.62 * (1.0 - favor)));
++            let mask = smooth(dep + 0.5);
++            let (mut out, mut alpha) = (scale(CAST, shadow), shadow);
++            if mask > 0.0 {
++                let d = dep.max(0.0);
++                let (u, v) = ((x - bcx) / (w as f32 / 2.0), (y - bcy) / (h as f32 / 2.0));
++                let (along, across) = (u * lx + v * ly, v * lx - u * ly);
++                let rim = rim_coverage * bell(d - (0.28 * rim_size).max(0.48), (0.38 * rim_size).max(0.32));
++                let soft_edge = bell(d - 0.19 * softness, ((0.35 + rough) * softness).max(0.55));
++                // refraction: the lip compresses the scene, a gentler opposite curvature bends the centre
++                let inset = bell(d, (2.0 * rim_size).max(0.051 * short));
++                let curve = 0.31 * (1.0 - inset) / u.hypot(v).max(1.0);
++                let local = scene.face.at(x + limit * (curve * u - inset * nx), y + limit * (curve * v - inset * ny));
++                let ambient = scene.ambient.at(x, y);
++                let mut transmitted = mix(ambient, local, p.transmission);
++                let facing_veil = bell(along - 0.79, 0.36 + 0.30 * rough);
++                let (ambient_luma, local_luma) = (luma(ambient), luma(transmitted));
++                let bright_site = smooth((ambient_luma - 0.10) / 0.62);
++                let density = (p.opacity * (0.43 + 0.4 * ambient_luma + 0.1 * local_luma + 0.75 * facing_veil)).clamp(0.0, 1.0);
++                let veil = mix(p.tint, scale(transmitted, 0.67), 0.68);
++                for c in 0..3 {
++                    transmitted[c] += 0.28 * (transmitted[c] - ambient[c]) + 0.32 * (transmitted[c] - local_luma);
++                }
++                let mut body = mix(transmitted, veil, density);
++                let shade_color = mix(CAST, scale(ambient, 0.56), 0.42);
++                let shoulder = bell(d - 3.7 * rim_size, (softness * (0.8 + 0.58 * light_luma)).max(0.8));
++                let crest = bell(across + 0.14, 0.36 + 0.50 * rough);
++                let spill = (0.08 + 0.92 * crest) * favor;
++                body = mix(
++                    body,
++                    shade_color,
++                    shade * ((0.35 * soft_edge + 0.32 * shoulder) * (1.0 - 0.5 * bright_site) * (1.0 - spill) + 0.14 * facing_veil + 0.04),
++                );
++                body = mix(body, mix(WHITE, light, 0.64), (0.61 + 0.92 * light_luma) * p.specular * shoulder * spill);
++                let kick = (0.5 - 0.5 * facing).powf(1.22 * lobe)
++                    * bell(across - 0.18, 0.34 + 0.46 * rough)
++                    * (0.24 + 0.54 * fill_luma + 0.28 * (1.0 - bright_site) * light_luma);
++                body = mix(body, mix(WHITE, fill, 0.70), p.specular * shoulder * kick * 0.68);
++                let spec = (0.13 + 0.87 * bell(across + 0.02, 0.49 + 0.44 * rough)) * favor * (1.0 - 0.17 * bright_site);
++                let rim_response = 0.025 + 1.13 * spec + kick;
++                body = mix(body, mix(WHITE, mix(fill, light, favor), 0.21), p.rim_luminance * rim * rim_response);
++                let body = [body[0].clamp(0.0, 1.0), body[1].clamp(0.0, 1.0), body[2].clamp(0.0, 1.0)];
++                // the face over its own shadow
++                out = [body[0] * mask + out[0] * (1.0 - mask), body[1] * mask + out[1] * (1.0 - mask), body[2] * mask + out[2] * (1.0 - mask)];
++                alpha = mask + alpha * (1.0 - mask);
++            }
++            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
++            px[(ty * tw + tx) as usize] = q(alpha) << 24 | q(out[0]) << 16 | q(out[1]) << 8 | q(out[2]);
++        }
++    }
++    Tile { x: x0 - pad, y: y0 - pad, w: tw, h: th, px }
++}
++
++thread_local! {
++    static SCENE: RefCell<Option<(RECT, Scene)>> = const { RefCell::new(None) };
++    // finished tiles by (centre x, centre y, side): at rest every icon hits; a swell renders only the few that grow
++    static TILES: RefCell<HashMap<(i32, i32, i32), Tile>> = RefCell::new(HashMap::new());
++}
++
++/// Forgets the scene (the wallpaper or the screen changed): the next paint captures it again.
++pub(crate) fn forget() {
++    SCENE.set(None);
++    TILES.with_borrow_mut(HashMap::clear);
++}
++
++/// The desktop behind the dock `hwnd` (screen rectangle `wr`), with the dock itself left out of the capture.
++unsafe fn behind(hwnd: HWND, wr: RECT) -> Option<Img> {
++    const WDA_NONE: u32 = 0;
++    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
++    let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
++    if w <= 0 || h <= 0 || SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
++        return None;
++    }
++    windows_sys::Win32::Graphics::Dwm::DwmFlush(); // the next composition no longer has the dock in captures
++    let sdc = GetDC(null_mut());
++    let mdc = CreateCompatibleDC(sdc);
++    let mut bits: *mut core::ffi::c_void = null_mut();
++    let mut bi: BITMAPINFO = zeroed();
++    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..zeroed() };
++    let bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
++    let old = SelectObject(mdc, bmp);
++    let ok = BitBlt(mdc, 0, 0, w, h, sdc, wr.left, wr.top, SRCCOPY) != 0;
++    SetWindowDisplayAffinity(hwnd, WDA_NONE);
++    GdiFlush();
++    let img = (ok && !bits.is_null()).then(|| {
++        let src = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
++        Img { w, h, px: src.iter().map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect() }
++    });
++    SelectObject(mdc, old);
++    DeleteObject(bmp);
++    DeleteDC(mdc);
++    ReleaseDC(null_mut(), sdc);
++    img
++}
++
++/// Draws the glass tile for an icon of side `side` centred at (cx, cy) on the dock's frame `dc`. The scene is captured
++/// on first use (and again after `forget` or when the dock moved).
++pub(crate) unsafe fn draw(hwnd: HWND, dc: HDC, cx: i32, cy: i32, side: i32) {
++    let mut wr: RECT = zeroed();
++    GetWindowRect(hwnd, &mut wr);
++    let fresh = SCENE.with_borrow(|s| s.as_ref().is_some_and(|(r, _)| r.left == wr.left && r.top == wr.top && r.right == wr.right && r.bottom == wr.bottom));
++    if !fresh {
++        TILES.with_borrow_mut(HashMap::clear);
++        let Some(img) = behind(hwnd, wr) else { return };
++        let tint = winrust_common::style::glass_tint().unwrap_or(0xC0_000000 | (pal().bg & 0xFF_FFFF));
++        let (a, c) = ((tint >> 24) as f32 / 255.0, [(tint & 255) as f32 / 255.0, ((tint >> 8) & 255) as f32 / 255.0, ((tint >> 16) & 255) as f32 / 255.0]);
++        SCENE.set(Some((wr, Scene::new(img, sc(30) as f32, c, a, icon_px() as f32))));
++    }
++    TILES.with_borrow_mut(|tiles| {
++        if tiles.len() > 96 {
++            tiles.clear(); // swells leave many sizes behind
++        }
++        let t = tiles.entry((cx, cy, side)).or_insert_with(|| SCENE.with_borrow(|s| tile(&s.as_ref().expect("captured above").1, cx as f32, cy as f32, side as f32)));
++        blit(dc, t);
++    });
++}
++
++/// Puts a premultiplied tile on `dc` with per-pixel alpha.
++unsafe fn blit(dc: HDC, t: &Tile) {
++    let sdc = CreateCompatibleDC(dc);
++    let mut bits: *mut core::ffi::c_void = null_mut();
++    let mut bi: BITMAPINFO = zeroed();
++    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: t.w, biHeight: -t.h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..zeroed() };
++    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
++    if !bits.is_null() {
++        std::ptr::copy_nonoverlapping(t.px.as_ptr(), bits as *mut u32, t.px.len());
++        let old = SelectObject(sdc, bmp);
++        let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
++        AlphaBlend(dc, t.x, t.y, t.w, t.h, sdc, 0, 0, t.w, t.h, bf);
++        SelectObject(sdc, old);
++    }
++    DeleteObject(bmp);
++    DeleteDC(sdc);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A dock-sized scene like glass-design's studies: a soft diagonal change in light, dark on one side.
++    fn study(w: i32, h: i32) -> Img {
++        let mut px = Vec::with_capacity((w * h) as usize);
++        for y in 0..h {
++            for x in 0..w {
++                let t = smooth((x as f32 / w as f32) * 1.4 - (y as f32 / h as f32) * 0.5 - 0.2);
++                let c = mix(hex(0xB9C4A8), hex(0x1E3F4C), t);
++                px.push([(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8]);
++            }
++        }
++        Img { w, h, px }
++    }
++
++    #[test]
++    fn a_tile_is_opaque_inside_shadowed_around_and_clear_far_out() {
++        let scene = Scene::new(study(400, 96), 20.0, hex(0x26262A), 0.55, 52.0);
++        let t = tile(&scene, 200.0, 44.0, 52.0);
++        assert!(t.w > 52 && t.w == t.h, "room for the shadow: {}", t.w);
++        let a = |x: i32, y: i32| t.px[(y * t.w + x) as usize] >> 24;
++        assert_eq!(a(t.w / 2, t.h / 2), 255, "the face covers");
++        assert_eq!(a(0, 0), 0, "nothing in the far corner");
++        let pad = (t.w - 52) / 2;
++        assert!(a(t.w / 2, pad - 2) > 0, "a soft contact shadow just outside the edge");
++    }
++
++    /// Writes the tiles over the scene to `GLASS_PREVIEW` (a BMP), to look at.
++    #[test]
++    fn preview() {
++        let Some(out) = std::env::var_os("GLASS_PREVIEW") else { return };
++        let (w, h) = (520, 96);
++        let behind = study(w, h);
++        let scene = Scene::new(behind, 20.0, hex(0x26262A), 0.55, 52.0);
++        let mut canvas: Vec<C> = scene.face.px.iter().map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]).collect();
++        for k in 0..7 {
++            let t = tile(&scene, 50.0 + k as f32 * 70.0, 44.0, if k == 3 { 72.0 } else { 52.0 });
++            for ty in 0..t.h {
++                for tx in 0..t.w {
++                    let (x, y) = (t.x + tx, t.y + ty);
++                    if x < 0 || y < 0 || x >= w || y >= h {
++                        continue;
++                    }
++                    let p = t.px[(ty * t.w + tx) as usize];
++                    let a = (p >> 24) as f32 / 255.0;
++                    let c = [((p >> 16) & 255) as f32 / 255.0, ((p >> 8) & 255) as f32 / 255.0, (p & 255) as f32 / 255.0];
++                    let d = &mut canvas[(y * w + x) as usize];
++                    *d = [c[0] + d[0] * (1.0 - a), c[1] + d[1] * (1.0 - a), c[2] + d[2] * (1.0 - a)];
++                }
++            }
++        }
++        let mut bmp = Vec::new();
++        let size = 54 + (w * h * 4) as u32;
++        bmp.extend_from_slice(b"BM");
++        for v in [size, 0, 54, 40] {
++            bmp.extend_from_slice(&v.to_le_bytes());
++        }
++        bmp.extend_from_slice(&w.to_le_bytes());
++        bmp.extend_from_slice(&(-h).to_le_bytes());
++        bmp.extend_from_slice(&1u16.to_le_bytes());
++        bmp.extend_from_slice(&32u16.to_le_bytes());
++        for v in [0u32, (w * h * 4) as u32, 2835, 2835, 0, 0] {
++            bmp.extend_from_slice(&v.to_le_bytes());
++        }
++        for c in canvas {
++            bmp.extend_from_slice(&[(c[2] * 255.0) as u8, (c[1] * 255.0) as u8, (c[0] * 255.0) as u8, 255]);
++        }
++        std::fs::write(out, bmp).unwrap();
++    }
++}
 diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
-index f70b9d0..11f4df0 100644
+index f70b9d098ed3d0c1e62bffd2b263d9e8d7bae5d4..619591f552b0d5f18f6a19945a86aa76b023fd72 100644
 --- a/plugins/topbar/src/main.rs
 +++ b/plugins/topbar/src/main.rs
-@@ -31,6 +31,8 @@ mod shot;
+@@ -31,6 +31,9 @@ mod shot;
  mod lang;
  mod settings;
  mod second; // a bar on every other monitor
 +mod mb; // the Mac style's menu bar at the top
 +mod dockfx; // the Mac dock's magnification, labels and launch bounce
++mod glassfx; // Optical Glass tiles under the Mac dock's icons
  mod notif; // notifications under the calendar
  mod thumbs;
  mod wmi;
-@@ -79,7 +81,19 @@ fn vert() -> bool {
+@@ -79,7 +82,19 @@ fn vert() -> bool {
  }
  /// The floating dock (a pill in the middle of the bottom edge).
  fn dock() -> bool {
@@ -744,7 +1176,7 @@ index f70b9d0..11f4df0 100644
  }
  /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
  unsafe fn bar_x() -> i32 {
-@@ -101,10 +115,22 @@ unsafe fn axis_len() -> i32 {
+@@ -101,10 +116,22 @@ unsafe fn axis_len() -> i32 {
  fn dock_gap() -> i32 {
      if dock() { sc(8) } else { 0 }
  }
@@ -768,7 +1200,7 @@ index f70b9d0..11f4df0 100644
          let w = (cx * 3 / 5).max(sc(720)).min(cx);
          ((cx - w) / 2, w)
      } else {
-@@ -117,7 +143,7 @@ unsafe fn bar_y() -> i32 {
+@@ -117,7 +144,7 @@ unsafe fn bar_y() -> i32 {
  }
  /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
  unsafe fn pop_y(h: i32) -> i32 {
@@ -777,7 +1209,7 @@ index f70b9d0..11f4df0 100644
  }
  const GOOD: u32 = winrust_common::style::GOOD;
  const BAD: u32 = winrust_common::style::BAD;
-@@ -126,6 +152,8 @@ const CALLBACK: u32 = WM_APP + 1;
+@@ -126,6 +153,8 @@ const CALLBACK: u32 = WM_APP + 1;
  const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
  const NO_WINDOW: u32 = 0x0800_0000;
  const BAR_H: i32 = 40;
@@ -786,7 +1218,7 @@ index f70b9d0..11f4df0 100644
  // hit-test results. Buttons (Start, pins, windows) are >= 0 in left-to-right order; tray apps are TAPP + index.
  const NONE: i32 = -1;
  const SEARCH: i32 = -10;
-@@ -142,6 +170,7 @@ const GEAR_X: (i32, i32) = (6, 36); // its left edge and width, before scaling (
+@@ -142,6 +171,7 @@ const GEAR_X: (i32, i32) = (6, 36); // its left edge and width, before scaling (
  const POW_R: i32 = -15; // Restart button next to the clock (#173)
  const POW_S: i32 = -16; // Shut down button
  const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
@@ -794,7 +1226,7 @@ index f70b9d0..11f4df0 100644
  // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
  // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
  const SYS_LANG: i32 = 42; // the language label's slot
-@@ -290,6 +319,7 @@ thread_local! {
+@@ -290,6 +320,7 @@ thread_local! {
      static BAR_T: Cell<u64> = const { Cell::new(0) };
      static DESK_T: Cell<u64> = const { Cell::new(0) }; // last moment the bar had a reason to stay on the desktop
      static SCALE: Cell<f32> = const { Cell::new(1.0) };
@@ -802,7 +1234,7 @@ index f70b9d0..11f4df0 100644
      static FS_WND: Cell<isize> = const { Cell::new(0) }; // the window last seen fullscreen (fullscreen_now)
      static FS_OFF: Cell<u64> = const { Cell::new(0) }; // when a fullscreen window was last missing, ms (0 = it is there)
      static OLD_STATE: Cell<usize> = const { Cell::new(ABS_ALWAYSONTOP as usize) };
-@@ -311,6 +341,11 @@ thread_local! {
+@@ -311,6 +342,11 @@ thread_local! {
  fn wide(s: &str) -> Vec<u16> {
      s.encode_utf16().chain([0]).collect()
  }
@@ -814,7 +1246,7 @@ index f70b9d0..11f4df0 100644
  fn sc(v: i32) -> i32 {
      (v as f32 * SCALE.get()) as i32
  }
-@@ -320,7 +355,7 @@ fn icon_sc(v: i32) -> i32 {
+@@ -320,7 +356,7 @@ fn icon_sc(v: i32) -> i32 {
  }
  fn bar_h() -> i32 {
      let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
@@ -823,7 +1255,7 @@ index f70b9d0..11f4df0 100644
  }
  /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
  /// volume icon and the clock (and a click on empty space opened the battery panel).
-@@ -342,7 +377,11 @@ fn clock_w() -> i32 {
+@@ -342,7 +378,11 @@ fn clock_w() -> i32 {
          let [_, f_small, _, f_bold] = bar_fonts();
          let dc = CreateCompatibleDC(null_mut());
          let (tm, dt) = clock_texts();
@@ -836,7 +1268,7 @@ index f70b9d0..11f4df0 100644
          DeleteDC(dc);
          w
      }
-@@ -378,7 +417,7 @@ unsafe fn fly_toggle() {
+@@ -378,7 +418,7 @@ unsafe fn fly_toggle() {
      FHOT.set(-1);
      let scr = GetSystemMetrics(SM_CXSCREEN);
      let (bx, bw) = bar_x_w();
@@ -845,7 +1277,7 @@ index f70b9d0..11f4df0 100644
      SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
      let (x, y) = if vert() { (side_x(fw), (cx - fh / 2).min(GetSystemMetrics(SM_CYSCREEN) - fh - sc(8)).max(sc(8))) } else { ((cx - fw / 2).min(scr - fw - sc(8)).max(sc(8)), pop_y(fh)) };
      TF_ANIM.set((now_ms(), x, y));
-@@ -545,6 +584,7 @@ unsafe fn tip_text(h: i32) -> String {
+@@ -545,6 +585,7 @@ unsafe fn tip_text(h: i32) -> String {
          0 => "Start".into(),
          TAPP => "Hidden icons".into(),
          GEAR => t!("Стиль", "Style", ja: "スタイル", pt: "Estilo", zh: "样式").into(),
@@ -853,7 +1285,7 @@ index f70b9d0..11f4df0 100644
          SHOWDESK => t!("Показать рабочий стол", "Show desktop", ja: "デスクトップを表示", pt: "Mostrar a área de trabalho", zh: "显示桌面").into(),
          CLOCK => {
              let mut t: SYSTEMTIME = zeroed();
-@@ -889,8 +929,9 @@ unsafe fn place(hwnd: HWND) {
+@@ -889,8 +930,9 @@ unsafe fn place(hwnd: HWND) {
      ab.cbSize = size_of::<APPBARDATA>() as u32;
      ab.hWnd = hwnd;
      // the reserved strip: the bar itself plus the dock's gap under it
@@ -865,7 +1297,7 @@ index f70b9d0..11f4df0 100644
      if vert() {
          let left = i18n::style::side() == i18n::style::Side::Left;
          ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
-@@ -916,11 +957,20 @@ unsafe fn place(hwnd: HWND) {
+@@ -916,11 +958,20 @@ unsafe fn place(hwnd: HWND) {
      // windows slide under the bar and, covering the whole monitor, count as "fullscreen" and hide the bar.
      // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
      let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
@@ -887,7 +1319,7 @@ index f70b9d0..11f4df0 100644
      if vert() {
          SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
      } else {
-@@ -930,6 +980,7 @@ unsafe fn place(hwnd: HWND) {
+@@ -930,6 +981,7 @@ unsafe fn place(hwnd: HWND) {
      }
      InvalidateRect(hwnd, null(), 0);
      second::sync();
@@ -895,7 +1327,7 @@ index f70b9d0..11f4df0 100644
  }
  
  /// How far from its screen edge the bar may sit after ABM_QUERYPOS (room left for other appbars). Explorer sometimes answers
-@@ -1161,7 +1212,7 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
+@@ -1161,7 +1213,7 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
  
  /// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
  unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
@@ -904,7 +1336,7 @@ index f70b9d0..11f4df0 100644
      if !ic.is_null() {
          return ic;
      }
-@@ -1179,8 +1230,12 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
+@@ -1179,8 +1231,12 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
  
  /// Size app icons are drawn at. Icons are loaded at exactly this size:
  /// a 32 px icon stretched by DrawIconEx comes out jagged.
@@ -918,7 +1350,7 @@ index f70b9d0..11f4df0 100644
  }
  
  /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
-@@ -1208,6 +1263,7 @@ thread_local! {
+@@ -1208,6 +1264,7 @@ thread_local! {
  
  /// Recreate cached app icons after the size changes so they remain crisp.
  unsafe fn reload_icons() {
@@ -926,7 +1358,7 @@ index f70b9d0..11f4df0 100644
      PINS.with_borrow_mut(|pins| {
          for pin in pins.iter_mut() {
              let icon = lnk_icon(&pin.lnk, &pin.target);
-@@ -1243,10 +1299,87 @@ unsafe fn win_icon(w: HWND) -> HICON {
+@@ -1243,10 +1300,87 @@ unsafe fn win_icon(w: HWND) -> HICON {
          }
          return own(w);
      }
@@ -1015,7 +1447,7 @@ index f70b9d0..11f4df0 100644
  fn is_host(exe: &str) -> bool {
      const HOSTS: [&str; 8] = ["applicationframehost.exe", "javaw.exe", "java.exe", "pythonw.exe", "python.exe", "mmc.exe", "rundll32.exe", "dllhost.exe"];
      HOSTS.iter().any(|h| exe.rsplit('\\').next() == Some(*h))
-@@ -1273,7 +1406,7 @@ unsafe fn store_icon(frame: HWND) -> HICON {
+@@ -1273,7 +1407,7 @@ unsafe fn store_icon(frame: HWND) -> HICON {
          return null_mut();
      }
      let id = format!(r"shell:AppsFolder\{}", wstr_of(&buf));
@@ -1024,7 +1456,7 @@ index f70b9d0..11f4df0 100644
  }
  
  /// "c:\program files\windowsapps\claude_5.1.0.0_x64__pzs8\app\claude.exe" -> ("claude_pzs8", "app\claude.exe"):
-@@ -1535,7 +1668,11 @@ fn refresh_buttons() {
+@@ -1535,7 +1669,11 @@ fn refresh_buttons() {
              if mine.is_empty() {
                  return (0..p.len()).find(|&i| pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
              }
@@ -1037,7 +1469,7 @@ index f70b9d0..11f4df0 100644
          });
          match pin {
              Some(i) => btns[1 + i].wins.push(w),
-@@ -1779,7 +1916,7 @@ fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
+@@ -1779,7 +1917,7 @@ fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
  unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
      SelectObject(dc, f_glyph);
      let all = [
@@ -1046,7 +1478,7 @@ index f70b9d0..11f4df0 100644
          (SEARCH, l.lead_pos(SEARCH), l.bw, "\u{E721}"),
          (TASKVIEW, l.lead_pos(TASKVIEW), l.bw, "\u{E7C4}"),
      ];
-@@ -1905,7 +2042,7 @@ fn layout(w: i32) -> Layout {
+@@ -1905,7 +2043,7 @@ fn layout(w: i32) -> Layout {
      let btns_len = BTNS.with_borrow(|b| b.len()) as i32;
      let lead = lead_keys().len() as i32;
      let total_n = btns_len + lead; // + the search and Task View slots
@@ -1055,7 +1487,7 @@ index f70b9d0..11f4df0 100644
      let group_n = total_n - i32::from(sl);
      // centered on search + (Start if not pinned left) + pins only: opening an unpinned window adds a button on the right instead of shifting left
      let fixed = (PINS.with_borrow(|p| p.len()) as i32 + lead + if sl { 0 } else { 1 }).min(group_n);
-@@ -1918,9 +2055,15 @@ fn layout(w: i32) -> Layout {
+@@ -1918,9 +2056,15 @@ fn layout(w: i32) -> Layout {
      } else {
          (0, sc(GEAR_X.0))
      };
@@ -1073,7 +1505,7 @@ index f70b9d0..11f4df0 100644
      Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
  }
  
-@@ -1929,7 +2072,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+@@ -1929,7 +2073,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
      GetClientRect(hwnd, &mut r);
      // a side bar runs the same layout along its height
      let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
@@ -1085,7 +1517,7 @@ index f70b9d0..11f4df0 100644
      if sl {
          if x < l.start_x + l.bw {
              return 0; // Start reaches all the way to the screen corner
-@@ -1960,7 +2106,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+@@ -1960,7 +2107,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
      if x >= l.apps.0 {
          return TAPP + (x - l.apps.0) / sc(24);
      }
@@ -1097,7 +1529,7 @@ index f70b9d0..11f4df0 100644
      let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
      if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
  }
-@@ -2176,6 +2325,7 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
+@@ -2176,6 +2326,7 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
  unsafe fn fs_update(hwnd: HWND) {
      second::update(hwnd);
      let fs = fs_settled(fullscreen_now(hwnd));
@@ -1105,7 +1537,7 @@ index f70b9d0..11f4df0 100644
      // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
      // edges all the time); Win opens Start, which brings the bar with it
      let mut pt = POINT { x: 0, y: 0 };
-@@ -2204,7 +2354,7 @@ unsafe fn fs_update(hwnd: HWND) {
+@@ -2204,7 +2355,7 @@ unsafe fn fs_update(hwnd: HWND) {
      }
      // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
      // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
@@ -1114,7 +1546,7 @@ index f70b9d0..11f4df0 100644
      if FS_POLL.replace(poll) != poll {
          if poll {
              SetTimer(hwnd, 3, 250, None);
-@@ -2222,7 +2372,8 @@ thread_local! {
+@@ -2222,7 +2373,8 @@ thread_local! {
  /// The dock is in the way of the window in front (one dragged down under it): it hides like over the
  /// desktop and comes back when the pointer touches the bottom edge.
  unsafe fn dock_covered() -> bool {
@@ -1124,7 +1556,7 @@ index f70b9d0..11f4df0 100644
          return false;
      }
      let fg = GetForegroundWindow();
-@@ -2414,6 +2565,7 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
+@@ -2414,6 +2566,7 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
          SIG.set((s, 0));
          InvalidateRect(hwnd, null(), 0);
          second::invalidate();
@@ -1132,7 +1564,7 @@ index f70b9d0..11f4df0 100644
      } else if tick {
          SIG.set((s, quiet + 1));
      }
-@@ -2616,6 +2768,13 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
+@@ -2616,6 +2769,13 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
      bmp = CreateCompatibleBitmap(wdc, cr.right, h);
      SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
      BG.set((dc, bmp, key));
@@ -1146,7 +1578,7 @@ index f70b9d0..11f4df0 100644
      // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
      let lit = mix(pal().bg, pal().text, 0.045);
      if vert() {
-@@ -2641,6 +2800,99 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
+@@ -2641,6 +2801,106 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
      dc
  }
  
@@ -1195,7 +1627,14 @@ index f70b9d0..11f4df0 100644
 +    let grow = (1.0 + dockfx::MAG_GROW * th) * (1.0 - 0.14 * tp);
 +    let cy = mid - sc(3) - (sc(3) as f32 * th) as i32;
 +    let isz = (((icon_px().min(cr.bottom - sc(10)) as f32) * grow) as i32).min(2 * cy);
-+    dockfx::draw_icon(dc, icons[full], cx - isz / 2, cy - isz / 2, isz);
++    glass_icon(dc, icons[full], cx, cy, isz);
++}
++
++/// A dock icon of side `isz` centred at (cx, cy): on an Optical Glass tile of that size, drawn smaller and sharp on top.
++unsafe fn glass_icon(dc: HDC, ic: HICON, cx: i32, cy: i32, isz: i32) {
++    glassfx::draw(BAR.load(Relaxed) as HWND, dc, cx, cy, isz);
++    let g = isz * 68 / 100;
++    dockfx::draw_icon(dc, ic, cx - g / 2, cy - g / 2, g);
 +}
 +
 +/// One button of the Mac dock: no tile behind it; the icon swells and lifts as the pointer nears (`th`, 0..1), squeezes
@@ -1232,7 +1671,7 @@ index f70b9d0..11f4df0 100644
 +    if !ic.is_null() {
 +        match b.pin.and_then(|p| dockfx::bounce(-(p as isize) - 1, !b.wins.is_empty())) {
 +            Some(up) => dockfx::draw_later(ic, cx, cy - up, isz), // above the dock: its own window carries it
-+            None => dockfx::draw_icon(dc, ic, cx - isz / 2, cy - isz / 2, isz),
++            None => glass_icon(dc, ic, cx, cy, isz),
 +        }
 +    }
 +    if !b.wins.is_empty() {
@@ -1246,7 +1685,7 @@ index f70b9d0..11f4df0 100644
  fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
      key_of((scale.to_bits(), ui, icon, icon_size))
  }
-@@ -2649,7 +2901,9 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
+@@ -2649,7 +2909,9 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
  unsafe fn bar_fonts() -> [HFONT; 4] {
      let icon_size = i18n::style::icon_size();
      let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
@@ -1257,7 +1696,7 @@ index f70b9d0..11f4df0 100644
      let (fonts, k) = FONTS.get();
      if k == key {
          return fonts;
-@@ -2658,7 +2912,7 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
+@@ -2658,7 +2920,7 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
          DeleteObject(f);
      });
      let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
@@ -1266,7 +1705,7 @@ index f70b9d0..11f4df0 100644
      let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
      let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
      FONTS.set((fonts, key));
-@@ -2672,19 +2926,120 @@ unsafe fn paint(hwnd: HWND) {
+@@ -2672,19 +2934,120 @@ unsafe fn paint(hwnd: HWND) {
      GetClientRect(hwnd, &mut cr);
      let h = cr.bottom;
      BUSY.set(false);
@@ -1357,7 +1796,8 @@ index f70b9d0..11f4df0 100644
 +    }
 +    EndPaint(hwnd, &ps);
 +}
-+
+ 
+-    'horiz: {
 +/// The Mac dock's backing for one pass of the frosted paint: `base` (black or white) everywhere, the light rim on top.
 +unsafe fn mac_base(dc: HDC, cr: RECT, base: u32) {
 +    let h = cr.bottom;
@@ -1373,7 +1813,6 @@ index f70b9d0..11f4df0 100644
 +    fill(dc, RECT { left: 1, top: 1, right: cr.right - 1, bottom: h - 1 }, base, r - 2);
 +}
  
--    'horiz: {
 +/// Black pass `b` (in place) and white pass `w` of the same frame into premultiplied BGRA: alpha = 255 - (white - black).
 +fn unmix(b: &mut [u32], w: &[u32]) {
 +    for (p, &q) in b.iter_mut().zip(w) {
@@ -1383,7 +1822,7 @@ index f70b9d0..11f4df0 100644
 +        *p = a << 24 | c(16) | c(8) | c(0);
 +    }
 +}
- 
++
 +/// The bar's contents (everything over the background), drawn into `dc`.
 +unsafe fn paint_body(dc: HDC, cr: RECT, [f_txt, f_small, f_glyph, f_bold]: [HFONT; 4]) {
 +    let h = cr.bottom;
@@ -1394,7 +1833,7 @@ index f70b9d0..11f4df0 100644
      }
      let l = layout(cr.right);
      let fg = GetForegroundWindow();
-@@ -2694,16 +3049,25 @@ unsafe fn paint(hwnd: HWND) {
+@@ -2694,16 +3057,25 @@ unsafe fn paint(hwnd: HWND) {
      let hot = HOT.get();
      let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
  
@@ -1422,7 +1861,7 @@ index f70b9d0..11f4df0 100644
              if th > 0.01 || ta > 0.01 || tp > 0.0 {
                  fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
              }
-@@ -2744,10 +3108,16 @@ unsafe fn paint(hwnd: HWND) {
+@@ -2744,10 +3116,16 @@ unsafe fn paint(hwnd: HWND) {
                  }
              }
          }
@@ -1441,7 +1880,7 @@ index f70b9d0..11f4df0 100644
  
      // tray apps
      glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
-@@ -2807,23 +3177,15 @@ unsafe fn paint(hwnd: HWND) {
+@@ -2807,23 +3185,15 @@ unsafe fn paint(hwnd: HWND) {
      let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
      glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
      let (tm, dt) = clock_texts();
@@ -1470,7 +1909,7 @@ index f70b9d0..11f4df0 100644
  }
  
  // ---------- input ----------
-@@ -2957,8 +3319,12 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
+@@ -2957,8 +3327,12 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
      let (wins, pin, bicon) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin, b.icon)).unwrap_or((vec![], None, null_mut())));
      let exe = wins.first().map(|&w| exe_of(w)).unwrap_or_default();
      let (lnk, picon) = pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| (wstr_of(&x.lnk), x.icon)))).unwrap_or_default();
@@ -1484,7 +1923,7 @@ index f70b9d0..11f4df0 100644
      let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
      let sub = match (wins.len(), pin.is_some()) {
          (0, _) => t!("Закреплено · не запущено", "Pinned · not running", ja: "固定済み · 未起動", pt: "Fixado · não está em execução", zh: "已固定 · 未运行").to_string(),
-@@ -3016,6 +3382,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
+@@ -3016,6 +3390,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                  // by path, not by the index seen when the menu opened: PINS may have changed meanwhile
                  match PINS.with_borrow(|p| p.iter().position(|x| !lnk.is_empty() && wstr_of(&x.lnk) == lnk)) {
                      Some(p) => unpin(p),
@@ -1492,7 +1931,7 @@ index f70b9d0..11f4df0 100644
                      None if lnk.is_empty() => pin_exe(&exe, &proc_args(first_pid)),
                      None => {}
                  }
-@@ -3185,7 +3552,8 @@ unsafe fn pin_exe(path: &str, args: &str) {
+@@ -3185,7 +3560,8 @@ unsafe fn pin_exe(path: &str, args: &str) {
              let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
          }
          let icon = lnk_icon(&lnk, exe);
@@ -1502,7 +1941,7 @@ index f70b9d0..11f4df0 100644
      }
  }
  
-@@ -3527,6 +3895,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+@@ -3527,6 +3903,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
          POW_R | POW_S if left => power_click(h),
          POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
          KEYB if left => fly::touch_keyboard(),
@@ -1514,7 +1953,7 @@ index f70b9d0..11f4df0 100644
          GEAR => style_menu(),
          TAPP..=-900 => {
              let slot = (h - TAPP) as usize;
-@@ -3550,6 +3923,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+@@ -3550,6 +3931,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
              match (wins.first(), left) {
                  // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                  (None, true) => lnk.iter().for_each(|l| {
@@ -1525,7 +1964,7 @@ index f70b9d0..11f4df0 100644
                      PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
                      open(l)
                  }),
-@@ -3601,8 +3978,9 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
+@@ -3601,8 +3986,9 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
  /// Screen x of the middle of a bar element, for its tooltip and menus.
  unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
      // along the bar: screen x for a bottom bar, screen y for a side bar
@@ -1536,7 +1975,7 @@ index f70b9d0..11f4df0 100644
          SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
          CLOCK => (l.clock.0 + l.clock.1) / 2,
          SHOWDESK => l.clock.1 + sc(3),
-@@ -3617,6 +3995,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
+@@ -3617,6 +4003,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
  }
  
  unsafe fn bar_layout(hwnd: HWND) -> Layout {
@@ -1546,7 +1985,7 @@ index f70b9d0..11f4df0 100644
      let mut r: RECT = zeroed();
      GetClientRect(hwnd, &mut r);
      layout(if vert() { r.bottom } else { r.right })
-@@ -3666,8 +4047,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3666,8 +4055,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              let h = HOT.get();
              if h != NONE && !fly::any_open() {
                  let cx = tip_cx(&bar_layout(hwnd), h);
@@ -1559,7 +1998,7 @@ index f70b9d0..11f4df0 100644
                      thumbs::hide_preview();
                      show_tip(tip_text(h), cx);
                  }
-@@ -3694,11 +4077,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3694,11 +4085,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_TIMER if wp == 4 => {
              InvalidateRect(hwnd, null(), 0);
          }
@@ -1583,7 +2022,7 @@ index f70b9d0..11f4df0 100644
          WIN_V => {
              let (x, w) = bar_x_w();
              hist::show(hwnd, x + w / 2);
-@@ -3753,6 +4146,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3753,6 +4154,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_MOUSEMOVE => {
              let x = (lp & 0xffff) as i16 as i32;
              let y = (lp >> 16) as i16 as i32;
@@ -1591,7 +2030,7 @@ index f70b9d0..11f4df0 100644
              BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
              let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
              if let Some(from) = moving {
-@@ -3764,10 +4158,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3764,10 +4166,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
              let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
              TrackMouseEvent(&mut tme);
@@ -1607,7 +2046,7 @@ index f70b9d0..11f4df0 100644
                  }
                  InvalidateRect(hwnd, null(), 0);
              }
-@@ -3775,6 +4173,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3775,6 +4181,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_MOUSELEAVE => {
              hide_tip(hwnd);
              HOT.set(-1);
@@ -1615,7 +2054,7 @@ index f70b9d0..11f4df0 100644
              InvalidateRect(hwnd, null(), 0);
          }
          WM_MOUSEWHEEL => {
-@@ -3790,6 +4189,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3790,6 +4197,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
              let x = (lp & 0xffff) as i16 as i32;
              let y = (lp >> 16) as i16 as i32;
@@ -1623,7 +2062,24 @@ index f70b9d0..11f4df0 100644
              let h = hit(hwnd, x, y);
              if msg == WM_LBUTTONDOWN {
                  if let Some(button) = button_key(h) {
-@@ -3849,6 +4249,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3838,7 +4246,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                 place(hwnd);
+             }
+         }
+-        WM_DISPLAYCHANGE => place(hwnd),
++        WM_DISPLAYCHANGE => {
++            glassfx::forget(); // the desktop behind the dock moved
++            place(hwnd)
++        }
++        WM_SETTINGCHANGE if wp == 0x0014 => {
++            // SPI_SETDESKWALLPAPER: the dock's glass shows the new wallpaper
++            glassfx::forget();
++            InvalidateRect(hwnd, null(), 0);
++        }
+         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
+             if work_area_drifted() && may_fix_drift() { place(hwnd); }
+         }
+@@ -3849,6 +4265,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              SHAppBarMessage(ABM_REMOVE, &mut ab);
              set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
              second::release();
@@ -1631,7 +2087,7 @@ index f70b9d0..11f4df0 100644
              show_taskbar(OLD_STATE.get());
              forget_taskbar_state();
              DestroyWindow(HOST.replace(null_mut()));
-@@ -3915,8 +4316,9 @@ fn main() {
+@@ -3915,8 +4332,9 @@ fn main() {
          SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
          SetProcessDPIAware();
          let dc = GetDC(null_mut());
@@ -1642,7 +2098,7 @@ index f70b9d0..11f4df0 100644
          SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()));
          load_pins();
          fly::init(GetModuleHandleW(null()));
-@@ -4033,6 +4435,15 @@ mod pin_match_tests {
+@@ -4033,6 +4451,15 @@ mod pin_match_tests {
  
  #[cfg(test)]
  mod tests {
@@ -1660,7 +2116,7 @@ index f70b9d0..11f4df0 100644
          let mut g = (0, 0);
 diff --git a/plugins/topbar/src/mb.rs b/plugins/topbar/src/mb.rs
 new file mode 100644
-index 0000000..d2db513
+index 0000000000000000000000000000000000000000..d2db513db2c9c5aaeaacbae75baa624de20e2f0b
 --- /dev/null
 +++ b/plugins/topbar/src/mb.rs
 @@ -0,0 +1,233 @@
@@ -1898,7 +2354,7 @@ index 0000000..d2db513
 +    0
 +}
 diff --git a/plugins/topbar/src/settings.rs b/plugins/topbar/src/settings.rs
-index 0ebdf58..c17def4 100644
+index 0ebdf58dc2ce4869b7aab72251ebac87dda38770..c17def4f3847b8d012d557005a67765de65bb638 100644
 --- a/plugins/topbar/src/settings.rs
 +++ b/plugins/topbar/src/settings.rs
 @@ -59,6 +59,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
