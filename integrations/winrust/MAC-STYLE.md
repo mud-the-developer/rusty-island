@@ -43,7 +43,7 @@ magnification, labels and a launch bounce. Written from scratch, kept light on m
    이미 받은 폴더면 패치가 들어가 있는지만 확인합니다.
 
 4. 바의 톱니바퀴를 누르고 **Theme → Mac**을 고릅니다.
-5. 큰 화면에서 바와 독이 작아 보이면 톱니바퀴 → **Size → Scale**에서 110~150 %를 고릅니다. rusty-island의 노치도 같은 값(`%ProgramData%WinRustui-scale.txt`)을 따라 커집니다.
+5. 큰 화면에서 바와 독이 작아 보이면 톱니바퀴 → **Size → Scale**에서 110~150 %를 고릅니다. rusty-island의 노치도 같은 값(`%ProgramData%\WinRust\ui-scale.txt`)을 따라 커집니다.
 
 ## 라이선스
 
