@@ -102,19 +102,24 @@ pub fn inside((rx, ry, rw, rh): Rect, x: f32, y: f32) -> bool {
     x >= rx && x < rx + rw && y >= ry && y < ry + rh
 }
 
-// The open layout at 100 %: the chip row, the media line of the list, cards, the list's footer.
+// The open layout at 100 %: the list's title row (in the notch's own strip), the banner's top margin, cards, the
+// media card, the "more below" hint.
 const HEAD: f32 = 42.0;
-const MEDIA_ROW: f32 = 30.0;
-const CARD: f32 = 60.0;
-const CARD_SHORT: f32 = 46.0;
+const BANNER_TOP: f32 = 34.0;
+const CARD: f32 = 62.0;
+const CARD_SHORT: f32 = 48.0;
+const MEDIA_CARD: f32 = 48.0;
 const GAP: f32 = 6.0;
 const INSET: f32 = 12.0;
-const MORE_ROW: f32 = 24.0;
-const FOOT: f32 = 36.0;
+const MORE_ROW: f32 = 26.0;
 const BOTTOM: f32 = 12.0;
 /// The cards peeking out under a stack, and the head row of an unfolded one.
 const STACK: f32 = 9.0;
-const GROUP_HEAD: f32 = 26.0;
+const GROUP_HEAD: f32 = 30.0;
+/// The app's square on a card.
+const ICON: f32 = 30.0;
+const CARD_BG: Rgba = Rgba(26, 26, 28, 255);
+const CARD_HOT: Rgba = Rgba(40, 40, 43, 255);
 
 fn card_h(n: &Note) -> f32 {
     if n.body.trim().is_empty() { CARD_SHORT } else { CARD }
@@ -123,11 +128,16 @@ fn card_h(n: &Note) -> f32 {
 /// The open pill's height at 100 % for this state: `rows` (the plain card) when no notifications are on show.
 #[must_use]
 pub fn open_height(st: &AppState, rows: f32) -> f32 {
-    let gaps = |n: usize| GAP * n.saturating_sub(1) as f32;
+    let gaps = |n: usize| GAP * n as f32;
     match st.listing() {
         Listing::None => rows,
-        Listing::Banner { notes, more } => HEAD + notes.iter().map(card_h).sum::<f32>() + gaps(notes.len()) + if more > 0 { MORE_ROW } else { 0.0 } + BOTTOM,
-        Listing::Center { rows, .. } => HEAD + if st.media.is_some() { MEDIA_ROW } else { 0.0 } + rows.iter().map(row_h).sum::<f32>() + gaps(rows.len()) + FOOT,
+        Listing::Banner { notes, more } => {
+            BANNER_TOP + notes.iter().map(card_h).sum::<f32>() + gaps(notes.len().saturating_sub(1)) + if more > 0 { MORE_ROW } else { 0.0 } + BOTTOM
+        }
+        Listing::Center { rows, below, .. } => {
+            let media = if st.media.is_some() { MEDIA_CARD + GAP } else { 0.0 };
+            HEAD + media + rows.iter().map(row_h).sum::<f32>() + gaps(rows.len().saturating_sub(1)) + if below > 0 { MORE_ROW } else { 0.0 } + BOTTOM
+        }
     }
 }
 
@@ -277,7 +287,8 @@ fn chip_row(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, left: f32, right
     fonts.draw(pm, &chip, left + 8.0 * s, baseline(cy, px), px, Weight::Bold, TEXT.with_alpha(a));
 }
 
-/// The open island as a column of notification cards: the banner, or the list with its footer.
+/// The open island as a column of notification cards: the banner (cards only), or the list under its title row,
+/// with the song on top.
 fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect, a: f32, listing: Listing, drawn: &mut Drawn) {
     let st = v.state;
     let s = v.scale;
@@ -290,28 +301,52 @@ fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect,
         Listing::Center { rows, .. } => (rows.clone(), false),
         Listing::None => return,
     };
-    let (chip, accent) = if banner {
-        let n = st.fresh.len();
-        let label = t(v.lang, Key::Notification);
-        (if n > 1 { format!("{label} {n}") } else { label.to_string() }, Accent::Note)
-    } else {
-        (chip_text(v), Accent::of(st))
-    };
-    chip_row(pm, fonts, v, x + 20.0 * s, x + w - 20.0 * s, y + 22.0 * s, &chip, accent, a);
-    let mut cy = y + HEAD * s;
+    let mut cy = y + if banner { BANNER_TOP } else { HEAD } * s;
 
-    // the song, on one line above the list
+    if let Listing::Center { total, .. } = listing {
+        // the title, its count, and "clear all" as plain text on the right
+        let mid = y + 22.0 * s;
+        let title = t(v.lang, Key::Notification);
+        let end = fonts.draw(pm, title, x + 22.0 * s, baseline(mid, px * 1.08), px * 1.08, Weight::Bold, TEXT.with_alpha(a));
+        let count = total.to_string();
+        fonts.draw(pm, &count, end + 7.0 * s, baseline(mid, px * 1.08), px * 1.08, Weight::Regular, DIM.with_alpha(a * 0.8));
+        let label = if ko { "모두 지우기" } else { "Clear all" };
+        let lw = fonts.measure(label, px * 0.88, Weight::Regular);
+        let r = (x + w - 22.0 * s - lw - 8.0 * s, mid - 11.0 * s, lw + 16.0 * s, 22.0 * s);
+        let hot = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
+        fonts.draw(pm, label, r.0 + 8.0 * s, baseline(mid, px * 0.88), px * 0.88, Weight::Regular, (if hot { TEXT } else { DIM }).with_alpha(a));
+        drawn.targets.push((r, AppEvent::ClearNotes));
+    }
+
+    // the song as a small card above the list (a click on it plays or pauses)
     if !banner && let Some(m) = &st.media {
-        if fits(cy + MEDIA_ROW * s) {
-            let mid = cy + MEDIA_ROW * s / 2.0 - 3.0 * s;
-            let icon = if m.playing { pause_icon(left + 10.0 * s, mid, 5.5 * s) } else { play_icon(left + 10.0 * s, mid, 5.5 * s) };
-            if let Some(p) = icon {
-                fill(pm, &p, GREEN.with_alpha(a));
+        let r = (left, cy, right - left, MEDIA_CARD * s);
+        if fits(cy + r.3) {
+            let hot = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
+            if let Some(p) = rrect(r.0, r.1, r.2, r.3, 14.0 * s) {
+                fill(pm, &p, (if hot { CARD_HOT } else { CARD_BG }).with_alpha(a));
             }
-            let line = fonts.fit(&m.line(), px * 0.92, Weight::Regular, right - left - 30.0 * s);
-            fonts.draw(pm, &line, left + 24.0 * s, baseline(mid, px * 0.92), px * 0.92, Weight::Regular, DIM.with_alpha(a));
+            let (ix, iy) = (left + 10.0 * s, cy + (r.3 - ICON * s) / 2.0);
+            if let Some(p) = rrect(ix, iy, ICON * s, ICON * s, 8.0 * s) {
+                fill(pm, &p, GREEN.with_alpha(a * 0.9));
+            }
+            let (cx, cyi) = (ix + ICON * s / 2.0, iy + ICON * s / 2.0);
+            let icon = if m.playing { pause_icon(cx + 1.0 * s, cyi, 6.0 * s) } else { play_icon(cx, cyi, 6.0 * s) };
+            if let Some(p) = icon {
+                fill(pm, &p, TEXT.with_alpha(a));
+            }
+            let l = ix + ICON * s + 10.0 * s;
+            let (title, artist) = if m.title.trim().is_empty() { (m.artist.as_str(), "") } else { (m.title.as_str(), m.artist.as_str()) };
+            let title = fonts.fit(title, px * 0.95, Weight::Bold, right - 12.0 * s - l);
+            if artist.trim().is_empty() {
+                fonts.draw(pm, &title, l, baseline(cy + r.3 / 2.0, px * 0.95), px * 0.95, Weight::Bold, TEXT.with_alpha(a));
+            } else {
+                fonts.draw(pm, &title, l, baseline(cy + r.3 / 2.0 - 8.0 * s, px * 0.95), px * 0.95, Weight::Bold, TEXT.with_alpha(a));
+                let artist = fonts.fit(artist, px * 0.85, Weight::Regular, right - 12.0 * s - l);
+                fonts.draw(pm, &artist, l, baseline(cy + r.3 / 2.0 + 9.0 * s, px * 0.85), px * 0.85, Weight::Regular, DIM.with_alpha(a));
+            }
         }
-        cy += MEDIA_ROW * s;
+        cy += (MEDIA_CARD + GAP) * s;
     }
 
     let top = cy;
@@ -324,10 +359,10 @@ fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect,
                 Row::Stack { app, newest, count } => {
                     // the two cards under the newest one peek out below it
                     let ch = card_h(newest) * s;
-                    for (k, inset) in [(2.0, 18.0), (1.0, 9.0)] {
+                    for (k, inset, c) in [(2.0, 18.0, Rgba(16, 16, 17, 255)), (1.0, 9.0, Rgba(21, 21, 22, 255))] {
                         let peek = STACK * s * k / 2.0;
-                        if let Some(p) = rrect(left + inset * s, cy + ch - 10.0 * s + peek, right - left - 2.0 * inset * s, 10.0 * s, 8.0 * s) {
-                            fill(pm, &p, (if k > 1.5 { Rgba(14, 14, 14, 255) } else { Rgba(19, 19, 19, 255) }).with_alpha(a));
+                        if let Some(p) = rrect(left + inset * s, cy + ch - 12.0 * s + peek, right - left - 2.0 * inset * s, 12.0 * s, 8.0 * s) {
+                            fill(pm, &p, c.with_alpha(a));
                         }
                     }
                     note_card(pm, fonts, v, newest, Some((app, *count)), (left, cy, right - left, ch), a, drawn);
@@ -340,45 +375,43 @@ fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect,
     cy -= GAP * s;
     drawn.list = Some((left, top, right - left, cy - top));
 
-    match listing {
-        Listing::Banner { more, .. } if more > 0 && fits(cy + MORE_ROW * s) => {
-            let text = if ko { format!("+{more}개 더") } else { format!("+{more} more") };
-            let tw = fonts.measure(&text, px * 0.85, Weight::Bold);
-            fonts.draw(pm, &text, x + (w - tw) / 2.0, baseline(cy + MORE_ROW * s / 2.0 + 2.0 * s, px * 0.85), px * 0.85, Weight::Bold, DIM.with_alpha(a));
-        }
-        Listing::Center { above, below, total, .. } if fits(cy + FOOT * s - 6.0 * s) => {
-            let mid = cy + FOOT * s / 2.0;
-            let count = if ko { format!("알림 {total}개") } else { format!("{total} notifications") };
-            let scrolled = match (above, below) {
-                (0, 0) => String::new(),
-                (_, 0) => {
-                    if ko {
-                        format!(" · 위로 {above}개")
-                    } else {
-                        format!(" · {above} above")
-                    }
-                }
-                (_, b) => {
-                    if ko {
-                        format!(" · 아래로 {b}개 더")
-                    } else {
-                        format!(" · {b} more below")
-                    }
-                }
-            };
-            fonts.draw(pm, &format!("{count}{scrolled}"), left + 4.0 * s, baseline(mid, px * 0.85), px * 0.85, Weight::Regular, DIM.with_alpha(a));
-            let label = if ko { "모두 지우기" } else { "Clear all" };
-            let lw = fonts.measure(label, px * 0.85, Weight::Bold) + 20.0 * s;
-            let r = (right - lw, mid - 11.0 * s, lw, 22.0 * s);
-            let hot = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
-            if let Some(p) = rrect(r.0, r.1, r.2, r.3, 11.0 * s) {
-                fill(pm, &p, TEXT.with_alpha(a * if hot { 0.22 } else { 0.12 }));
-            }
-            fonts.draw(pm, label, r.0 + 10.0 * s, baseline(mid, px * 0.85), px * 0.85, Weight::Bold, TEXT.with_alpha(a));
-            drawn.targets.push((r, AppEvent::ClearNotes));
-        }
-        _ => {}
+    let more = match listing {
+        Listing::Banner { more, .. } => more,
+        Listing::Center { below, .. } => below,
+        Listing::None => 0,
+    };
+    if more > 0 && fits(cy + MORE_ROW * s) {
+        let text = match (banner, ko) {
+            (true, true) => format!("+{more}개 더"),
+            (true, false) => format!("+{more} more"),
+            (false, true) => format!("아래로 {more}개 더"),
+            (false, false) => format!("{more} more below"),
+        };
+        let tw = fonts.measure(&text, px * 0.82, Weight::Regular);
+        fonts.draw(pm, &text, x + (w - tw) / 2.0, baseline(cy + MORE_ROW * s / 2.0 + 2.0 * s, px * 0.82), px * 0.82, Weight::Regular, DIM.with_alpha(a * 0.8));
     }
+}
+
+/// A rounded square with the app's first letter, in a colour of its own (the same app, the same colour).
+fn app_icon(pm: &mut Pixmap, fonts: &mut Fonts, app: &str, x: f32, y: f32, size: f32, a: f32) {
+    const COLORS: [Rgba; 8] = [
+        Rgba(10, 132, 255, 255),
+        Rgba(94, 92, 230, 255),
+        Rgba(191, 90, 242, 255),
+        Rgba(255, 55, 95, 255),
+        Rgba(255, 149, 0, 255),
+        Rgba(52, 199, 89, 255),
+        Rgba(0, 199, 190, 255),
+        Rgba(142, 142, 147, 255),
+    ];
+    let hash = app.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ u32::from(b));
+    if let Some(p) = rrect(x, y, size, size, size * 0.27) {
+        fill(pm, &p, COLORS[hash as usize % COLORS.len()].with_alpha(a));
+    }
+    let letter: String = app.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "•".into());
+    let lp = size * 0.5;
+    let lw = fonts.measure(&letter, lp, Weight::Bold);
+    fonts.draw(pm, &letter, x + (size - lw) / 2.0, baseline(y + size / 2.0, lp), lp, Weight::Bold, TEXT.with_alpha(a));
 }
 
 /// The head of an unfolded stack: the app and its count, a fold button and a close button that clears the app.
@@ -424,22 +457,25 @@ fn close_button(pm: &mut Pixmap, v: &IslandView, r: Rect, a: f32) {
     }
 }
 
-/// One notification: the app and its age on top, the title, then the body; a close button while the pointer is on it.
-/// `stack`: it is the newest of a folded stack (app, count): a click unfolds it and the close button clears the app.
+/// One notification: the app's square on the left; the app and its age on top, the title, then the body; a close
+/// button in place of the age while the pointer is on it. `stack`: it is the newest of a folded stack (app, count): a
+/// click unfolds it and the close button clears the app.
 #[allow(clippy::too_many_arguments)]
 fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, stack: Option<(&str, usize)>, r: Rect, a: f32, drawn: &mut Drawn) {
     let s = v.scale;
     let px = v.font_px * s;
     let (x, y, w, h) = r;
     let hot = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
+    // opaque, so the cards of a stack hide under it
     if let Some(p) = rrect(x, y, w, h, 14.0 * s) {
-        // opaque, so the cards of a stack hide under it
-        fill(pm, &p, (if hot { Rgba(38, 38, 38, 255) } else { Rgba(24, 24, 24, 255) }).with_alpha(a));
+        fill(pm, &p, (if hot { CARD_HOT } else { CARD_BG }).with_alpha(a));
     }
-    let (l, rt) = (x + 12.0 * s, x + w - 12.0 * s);
-    let small = px * 0.82;
-    let line1 = y + 15.0 * s;
-    // the close button takes the age's place under the pointer
+    let app = if n.app.trim().is_empty() { t(v.lang, Key::Notification) } else { n.app.as_str() };
+    app_icon(pm, fonts, app, x + 10.0 * s, y + (h - ICON * s) / 2.0, ICON * s, a);
+    let (l, rt) = (x + 10.0 * s + ICON * s + 10.0 * s, x + w - 12.0 * s);
+    let small = px * 0.8;
+    let two = n.body.trim().is_empty() || n.title.trim().is_empty();
+    let line1 = y + if two { 16.0 } else { 15.0 } * s;
     let close = (rt - 20.0 * s, line1 - 10.0 * s, 20.0 * s, 20.0 * s);
     let age_w = if hot {
         close_button(pm, v, close, a);
@@ -452,28 +488,27 @@ fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, stack
     } else {
         let age = if n.at > 0 { crate::dashboard::ago(v.now, Some(n.at), v.lang) } else { String::new() };
         let aw = fonts.measure(&age, small, Weight::Regular);
-        fonts.draw(pm, &age, rt - aw, baseline(line1, small), small, Weight::Regular, DIM.with_alpha(a * 0.8));
+        fonts.draw(pm, &age, rt - aw, baseline(line1, small), small, Weight::Regular, DIM.with_alpha(a * 0.75));
         aw
     };
-    let app = if n.app.trim().is_empty() { t(v.lang, Key::Notification) } else { n.app.as_str() };
     // a stack says how many it holds next to the app
     let badge = stack.map(|(_, c)| c.to_string());
-    let badge_w = badge.as_ref().map_or(0.0, |b| fonts.measure(b, small * 0.92, Weight::Bold) + 12.0 * s + 6.0 * s);
-    let app = fonts.fit(app, small, Weight::Bold, (rt - l - age_w - badge_w - 10.0 * s).max(0.0));
-    let end = fonts.draw(pm, &app, l, baseline(line1, small), small, Weight::Bold, DIM.with_alpha(a));
+    let badge_w = badge.as_ref().map_or(0.0, |b| fonts.measure(b, small * 0.92, Weight::Bold) + 18.0 * s);
+    let app = fonts.fit(app, small, Weight::Regular, (rt - l - age_w - badge_w - 10.0 * s).max(0.0));
+    let end = fonts.draw(pm, &app, l, baseline(line1, small), small, Weight::Regular, DIM.with_alpha(a));
     if let Some(b) = badge {
         let bx = end + 6.0 * s;
         if let Some(p) = rrect(bx, line1 - 8.0 * s, badge_w - 6.0 * s, 16.0 * s, 8.0 * s) {
-            fill(pm, &p, TEXT.with_alpha(a * 0.2));
+            fill(pm, &p, TEXT.with_alpha(a * 0.16));
         }
         fonts.draw(pm, &b, bx + 6.0 * s, baseline(line1, small * 0.92), small * 0.92, Weight::Bold, TEXT.with_alpha(a));
     }
     let title = if n.title.trim().is_empty() { n.body.as_str() } else { n.title.as_str() };
-    let title = fonts.fit(&island_core::text::one_line(&[title]), px, Weight::Bold, rt - l);
-    fonts.draw(pm, &title, l, baseline(y + 33.0 * s, px), px, Weight::Bold, TEXT.with_alpha(a));
-    if !n.body.trim().is_empty() && !n.title.trim().is_empty() {
-        let body = fonts.fit(&island_core::text::one_line(&[n.body.as_str()]), px * 0.92, Weight::Regular, rt - l);
-        fonts.draw(pm, &body, l, baseline(y + 49.0 * s, px * 0.92), px * 0.92, Weight::Regular, DIM.with_alpha(a));
+    let title = fonts.fit(&island_core::text::one_line(&[title]), px * 0.98, Weight::Bold, rt - l);
+    fonts.draw(pm, &title, l, baseline(y + if two { 34.0 } else { 33.0 } * s, px * 0.98), px * 0.98, Weight::Bold, TEXT.with_alpha(a));
+    if !two {
+        let body = fonts.fit(&island_core::text::one_line(&[n.body.as_str()]), px * 0.9, Weight::Regular, rt - l);
+        fonts.draw(pm, &body, l, baseline(y + 50.0 * s, px * 0.9), px * 0.9, Weight::Regular, DIM.with_alpha(a));
     }
     let e = match stack {
         Some((app, _)) => AppEvent::ToggleGroup { app: app.to_string() },
@@ -604,7 +639,7 @@ mod tests {
     fn a_stack_unfolds_on_a_click_and_its_head_folds_it() {
         let slack = |id| Note { id, app: "Slack".into(), title: "hi".into(), body: "b".into(), at: 900 };
         let mut st = AppState { hovered: true, notes: vec![slack(3), note(2, ""), slack(1)], ..AppState::default() };
-        assert_eq!(open_height(&st, 88.0), HEAD + CARD + STACK + CARD_SHORT + GAP + FOOT);
+        assert_eq!(open_height(&st, 88.0), HEAD + CARD + STACK + CARD_SHORT + GAP + BOTTOM);
         let mut pm = Pixmap::new(480, 400).unwrap();
         let mut fonts = Fonts::new(&[], &[]);
         let draw = |st: &AppState, pm: &mut Pixmap, fonts: &mut Fonts| {
@@ -613,11 +648,11 @@ mod tests {
             draw_island(pm, fonts, &v)
         };
         let d = draw(&st, &mut pm, &mut fonts);
-        assert_eq!(d.targets[0].1, AppEvent::ToggleGroup { app: "Slack".into() });
+        assert_eq!(d.targets[1].1, AppEvent::ToggleGroup { app: "Slack".into() });
         st.expanded = Some("Slack".into());
         let d = draw(&st, &mut pm, &mut fonts);
         let events: Vec<&AppEvent> = d.targets.iter().map(|t| &t.1).collect();
-        assert_eq!(events[..2], [&AppEvent::ClearGroup { app: "Slack".into() }, &AppEvent::ToggleGroup { app: "Slack".into() }]);
+        assert_eq!(events[1..3], [&AppEvent::ClearGroup { app: "Slack".into() }, &AppEvent::ToggleGroup { app: "Slack".into() }]);
         assert!(events.contains(&&AppEvent::NoteClicked { id: 1 }));
     }
 
@@ -656,9 +691,9 @@ mod tests {
     fn the_list_grows_with_its_cards_and_reports_where_they_are() {
         let mut st = AppState { hovered: true, notes: vec![note(1, "all 25 passed"), note(2, ""), note(3, "x")], ..AppState::default() };
         let h = open_height(&st, 88.0);
-        assert_eq!(h, HEAD + CARD + CARD_SHORT + CARD + 2.0 * GAP + FOOT);
+        assert_eq!(h, HEAD + CARD + CARD_SHORT + CARD + 2.0 * GAP + BOTTOM);
         st.media = Some(Media { title: "Song".into(), artist: String::new(), playing: false });
-        assert_eq!(open_height(&st, 88.0), h + MEDIA_ROW);
+        assert_eq!(open_height(&st, 88.0), h + MEDIA_CARD + GAP);
         let h = open_height(&st, 88.0);
         let mut pm = Pixmap::new(480, h as u32 + 4).unwrap();
         let mut fonts = Fonts::new(&[], &[]);
@@ -666,9 +701,9 @@ mod tests {
         v.w = 460.0;
         let d = draw_island(&mut pm, &mut fonts, &v);
         let events: Vec<&AppEvent> = d.targets.iter().map(|t| &t.1).collect();
-        assert_eq!(events, [&AppEvent::NoteClicked { id: 1 }, &AppEvent::NoteClicked { id: 2 }, &AppEvent::NoteClicked { id: 3 }, &AppEvent::ClearNotes]);
+        assert_eq!(events, [&AppEvent::ClearNotes, &AppEvent::NoteClicked { id: 1 }, &AppEvent::NoteClicked { id: 2 }, &AppEvent::NoteClicked { id: 3 }]);
         // the pointer on the second card brings out its close button, which wins over the card
-        let (r, _) = d.targets[1];
+        let (r, _) = d.targets[2];
         v.pointer = Some((r.0 + 20.0, r.1 + 20.0));
         let d = draw_island(&mut pm, &mut fonts, &v);
         assert_eq!(d.at(r.0 + 20.0, r.1 + 20.0), Some(&AppEvent::NoteClicked { id: 2 }));
@@ -684,6 +719,6 @@ mod tests {
         let mut v = view(&st, 130.0);
         v.w = 460.0;
         let d = draw_island(&mut pm, &mut fonts, &v);
-        assert_eq!(d.targets.len(), 1);
+        assert_eq!(d.targets.len(), 2, "clear all and the first card");
     }
 }

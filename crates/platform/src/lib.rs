@@ -238,7 +238,7 @@ mod notifications {
         i.event(AppEvent::HoverChanged(true));
         while i.frame(13.3) {}
         assert!(i.size().1 > 200, "room for three cards: {:?}", i.size());
-        let (r, AppEvent::NoteClicked { id }) = i.drawn.targets[0].clone() else { panic!("{:?}", i.drawn.targets) };
+        let (r, AppEvent::NoteClicked { id }) = i.drawn.targets[1].clone() else { panic!("{:?}", i.drawn.targets) };
         let (x, y) = (r.0 + 30.0, r.1 + 30.0);
         assert!(i.set_pointer(Some((x, y))), "the card lights up");
         assert!(!i.set_pointer(Some((x + 1.0, y))), "same card, nothing to redraw");
