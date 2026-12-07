@@ -38,7 +38,9 @@ fn notes_snap() -> Snapshot {
         media: Some(Media { title: "밤양갱".into(), artist: "비비 (BIBI)".into(), playing: true }),
         notes: vec![
             n(5, "Claude Code", "✅ cargo test finished in 2m05s", "all 25 passed", 20),
-            n(4, "Slack", "디자인 리뷰", "노치 목록 시안 올렸어요, 확인 부탁해요", 140),
+            n(7, "Slack", "디자인 리뷰", "노치 목록 시안 올렸어요, 확인 부탁해요", 140),
+            n(6, "Slack", "#release", "v0.3 태그 찍었습니다", 600),
+            n(4, "Slack", "점심", "오늘 12시 반 어때요?", 3_000),
             n(3, "Outlook", "Weekly sync moved to 3 PM", "", 1_900),
             n(2, "Windows Security", "Scan finished", "No threats found", 7_400),
             n(1, "Calendar", "Lunch", "12:30 · 2F", 30_000),
@@ -70,6 +72,7 @@ fn main() {
         ),
         ("banner", Lang::Ko, notes_snap(), false),
         ("list", Lang::Ko, notes_snap(), true),
+        ("list-open", Lang::Ko, notes_snap(), true),
     ];
     for (name, lang, snapshot, hover) in shots {
         let mut island = Island::new(Config::default(), lang, Fonts::new(&r, &b), scale);
@@ -79,6 +82,9 @@ fn main() {
         island.event(AppEvent::SnapshotUpdated { snapshot, now_ms: 1 });
         if hover {
             island.event(AppEvent::HoverChanged(true));
+        }
+        if name == "list-open" {
+            island.event(AppEvent::ToggleGroup { app: "Slack".into() });
         }
         let mut n = 0;
         while island.frame(16.0) && n < 500 {

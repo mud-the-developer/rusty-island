@@ -6,7 +6,7 @@ use crate::{Fonts, Rgba, Weight};
 use island_core::{
     Note,
     i18n::{Key, Lang, t},
-    island::{AppState, Feedback, Listing, compact_pills},
+    island::{AppEvent, AppState, Feedback, Listing, Row, compact_pills},
 };
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -79,23 +79,21 @@ pub struct IslandView<'a> {
 /// A rectangle: x, y, w, h.
 pub type Rect = (f32, f32, f32, f32);
 
-/// Where things landed in a frame: the pill, and what can be clicked on it.
+/// Where things landed in a frame: the pill, and what a click on it does.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Drawn {
     pub rect: Rect,
-    /// Notification cards and their close buttons, by id.
-    pub cards: Vec<(Rect, u64)>,
-    pub closes: Vec<(Rect, u64)>,
-    /// "Clear all".
-    pub clear: Option<Rect>,
+    /// Clickable areas, innermost first (a close button before the card it sits on).
+    pub targets: Vec<(Rect, AppEvent)>,
     /// The cards' column, where the wheel scrolls the list.
     pub list: Option<Rect>,
 }
 
 impl Drawn {
+    /// What a click at (x, y) does, if it is on something.
     #[must_use]
-    pub fn card_at(&self, x: f32, y: f32) -> Option<u64> {
-        self.cards.iter().find(|(r, _)| inside(*r, x, y)).map(|c| c.1)
+    pub fn at(&self, x: f32, y: f32) -> Option<&AppEvent> {
+        self.targets.iter().find(|(r, _)| inside(*r, x, y)).map(|t| &t.1)
     }
 }
 
@@ -114,6 +112,9 @@ const INSET: f32 = 12.0;
 const MORE_ROW: f32 = 24.0;
 const FOOT: f32 = 36.0;
 const BOTTOM: f32 = 12.0;
+/// The cards peeking out under a stack, and the head row of an unfolded one.
+const STACK: f32 = 9.0;
+const GROUP_HEAD: f32 = 26.0;
 
 fn card_h(n: &Note) -> f32 {
     if n.body.trim().is_empty() { CARD_SHORT } else { CARD }
@@ -122,11 +123,19 @@ fn card_h(n: &Note) -> f32 {
 /// The open pill's height at 100 % for this state: `rows` (the plain card) when no notifications are on show.
 #[must_use]
 pub fn open_height(st: &AppState, rows: f32) -> f32 {
-    let cards = |notes: &[Note]| notes.iter().map(card_h).sum::<f32>() + GAP * notes.len().saturating_sub(1) as f32;
+    let gaps = |n: usize| GAP * n.saturating_sub(1) as f32;
     match st.listing() {
         Listing::None => rows,
-        Listing::Banner { notes, more } => HEAD + cards(notes) + if more > 0 { MORE_ROW } else { 0.0 } + BOTTOM,
-        Listing::Center { notes, .. } => HEAD + if st.media.is_some() { MEDIA_ROW } else { 0.0 } + cards(notes) + FOOT,
+        Listing::Banner { notes, more } => HEAD + notes.iter().map(card_h).sum::<f32>() + gaps(notes.len()) + if more > 0 { MORE_ROW } else { 0.0 } + BOTTOM,
+        Listing::Center { rows, .. } => HEAD + if st.media.is_some() { MEDIA_ROW } else { 0.0 } + rows.iter().map(row_h).sum::<f32>() + gaps(rows.len()) + FOOT,
+    }
+}
+
+fn row_h(r: &Row) -> f32 {
+    match r {
+        Row::Note(n) => card_h(n),
+        Row::Stack { newest, .. } => card_h(newest) + STACK,
+        Row::Head { .. } => GROUP_HEAD,
     }
 }
 
@@ -276,9 +285,9 @@ fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect,
     let ko = v.lang == Lang::Ko;
     let (left, right) = (x + INSET * s, x + w - INSET * s);
     let fits = |bottom: f32| bottom <= y + h + 0.5; // the pill is still growing: only what is inside it
-    let (list, banner) = match listing {
-        Listing::Banner { notes, .. } => (notes, true),
-        Listing::Center { notes, .. } => (notes, false),
+    let (rows, banner): (Vec<Row>, bool) = match &listing {
+        Listing::Banner { notes, .. } => (notes.iter().map(Row::Note).collect(), true),
+        Listing::Center { rows, .. } => (rows.clone(), false),
         Listing::None => return,
     };
     let (chip, accent) = if banner {
@@ -306,12 +315,27 @@ fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect,
     }
 
     let top = cy;
-    for n in list {
-        let ch = card_h(n) * s;
-        if fits(cy + ch) {
-            note_card(pm, fonts, v, n, (left, cy, right - left, ch), a, drawn);
+    for row in &rows {
+        let rh = row_h(row) * s;
+        if fits(cy + rh) {
+            let r = (left, cy, right - left, rh);
+            match row {
+                Row::Note(n) => note_card(pm, fonts, v, n, None, r, a, drawn),
+                Row::Stack { app, newest, count } => {
+                    // the two cards under the newest one peek out below it
+                    let ch = card_h(newest) * s;
+                    for (k, inset) in [(2.0, 18.0), (1.0, 9.0)] {
+                        let peek = STACK * s * k / 2.0;
+                        if let Some(p) = rrect(left + inset * s, cy + ch - 10.0 * s + peek, right - left - 2.0 * inset * s, 10.0 * s, 8.0 * s) {
+                            fill(pm, &p, (if k > 1.5 { Rgba(14, 14, 14, 255) } else { Rgba(19, 19, 19, 255) }).with_alpha(a));
+                        }
+                    }
+                    note_card(pm, fonts, v, newest, Some((app, *count)), (left, cy, right - left, ch), a, drawn);
+                }
+                Row::Head { app, count } => group_head(pm, fonts, v, app, *count, r, a, drawn),
+            }
         }
-        cy += ch + GAP * s;
+        cy += rh + GAP * s;
     }
     cy -= GAP * s;
     drawn.list = Some((left, top, right - left, cy - top));
@@ -351,20 +375,66 @@ fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect,
                 fill(pm, &p, TEXT.with_alpha(a * if hot { 0.22 } else { 0.12 }));
             }
             fonts.draw(pm, label, r.0 + 10.0 * s, baseline(mid, px * 0.85), px * 0.85, Weight::Bold, TEXT.with_alpha(a));
-            drawn.clear = Some(r);
+            drawn.targets.push((r, AppEvent::ClearNotes));
         }
         _ => {}
     }
 }
 
+/// The head of an unfolded stack: the app and its count, a fold button and a close button that clears the app.
+#[allow(clippy::too_many_arguments)]
+fn group_head(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, app: &str, count: usize, (x, y, w, h): Rect, a: f32, drawn: &mut Drawn) {
+    let s = v.scale;
+    let px = v.font_px * s;
+    let ko = v.lang == Lang::Ko;
+    let mid = y + h / 2.0;
+    let name = if app.trim().is_empty() { t(v.lang, Key::Notification) } else { app };
+    let label = format!("{name}  {count}");
+    let label = fonts.fit(&label, px * 0.92, Weight::Bold, w * 0.6);
+    fonts.draw(pm, &label, x + 4.0 * s, baseline(mid, px * 0.92), px * 0.92, Weight::Bold, TEXT.with_alpha(a));
+    let close = (x + w - 22.0 * s, mid - 11.0 * s, 22.0 * s, 22.0 * s);
+    close_button(pm, v, close, a);
+    drawn.targets.push((close, AppEvent::ClearGroup { app: app.to_string() }));
+    let fold = if ko { "접기" } else { "Show less" };
+    let fw = fonts.measure(fold, px * 0.82, Weight::Bold) + 18.0 * s;
+    let fr = (close.0 - 6.0 * s - fw, mid - 11.0 * s, fw, 22.0 * s);
+    let hot = v.pointer.is_some_and(|(px_, py_)| inside(fr, px_, py_));
+    if let Some(p) = rrect(fr.0, fr.1, fr.2, fr.3, 11.0 * s) {
+        fill(pm, &p, TEXT.with_alpha(a * if hot { 0.22 } else { 0.12 }));
+    }
+    fonts.draw(pm, fold, fr.0 + 9.0 * s, baseline(mid, px * 0.82), px * 0.82, Weight::Bold, TEXT.with_alpha(a));
+    drawn.targets.push((fr, AppEvent::ToggleGroup { app: app.to_string() }));
+}
+
+/// A round × in `r`, brighter under the pointer.
+fn close_button(pm: &mut Pixmap, v: &IslandView, r: Rect, a: f32) {
+    let s = v.scale;
+    let (cx, cy, k) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 3.6 * s);
+    let on = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
+    if let Some(p) = PathBuilder::from_circle(cx, cy, 9.0 * s) {
+        fill(pm, &p, TEXT.with_alpha(a * if on { 0.35 } else { 0.18 }));
+    }
+    let mut b = PathBuilder::new();
+    b.move_to(cx - k, cy - k);
+    b.line_to(cx + k, cy + k);
+    b.move_to(cx + k, cy - k);
+    b.line_to(cx - k, cy + k);
+    if let Some(p) = b.finish() {
+        stroke(pm, &p, TEXT.with_alpha(a), 1.4 * s);
+    }
+}
+
 /// One notification: the app and its age on top, the title, then the body; a close button while the pointer is on it.
-fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, r: Rect, a: f32, drawn: &mut Drawn) {
+/// `stack`: it is the newest of a folded stack (app, count): a click unfolds it and the close button clears the app.
+#[allow(clippy::too_many_arguments)]
+fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, stack: Option<(&str, usize)>, r: Rect, a: f32, drawn: &mut Drawn) {
     let s = v.scale;
     let px = v.font_px * s;
     let (x, y, w, h) = r;
     let hot = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
     if let Some(p) = rrect(x, y, w, h, 14.0 * s) {
-        fill(pm, &p, TEXT.with_alpha(a * if hot { 0.15 } else { 0.09 }));
+        // opaque, so the cards of a stack hide under it
+        fill(pm, &p, (if hot { Rgba(38, 38, 38, 255) } else { Rgba(24, 24, 24, 255) }).with_alpha(a));
     }
     let (l, rt) = (x + 12.0 * s, x + w - 12.0 * s);
     let small = px * 0.82;
@@ -372,20 +442,12 @@ fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, r: Re
     // the close button takes the age's place under the pointer
     let close = (rt - 20.0 * s, line1 - 10.0 * s, 20.0 * s, 20.0 * s);
     let age_w = if hot {
-        let (cx, cy, k) = (close.0 + 10.0 * s, close.1 + 10.0 * s, 3.6 * s);
-        let on = v.pointer.is_some_and(|(px_, py_)| inside(close, px_, py_));
-        if let Some(p) = PathBuilder::from_circle(cx, cy, 9.0 * s) {
-            fill(pm, &p, TEXT.with_alpha(a * if on { 0.35 } else { 0.18 }));
-        }
-        let mut b = PathBuilder::new();
-        b.move_to(cx - k, cy - k);
-        b.line_to(cx + k, cy + k);
-        b.move_to(cx + k, cy - k);
-        b.line_to(cx - k, cy + k);
-        if let Some(p) = b.finish() {
-            stroke(pm, &p, TEXT.with_alpha(a), 1.4 * s);
-        }
-        drawn.closes.push((close, n.id));
+        close_button(pm, v, close, a);
+        let e = match stack {
+            Some((app, _)) => AppEvent::ClearGroup { app: app.to_string() },
+            None => AppEvent::NoteClosed { id: n.id },
+        };
+        drawn.targets.push((close, e));
         20.0 * s
     } else {
         let age = if n.at > 0 { crate::dashboard::ago(v.now, Some(n.at), v.lang) } else { String::new() };
@@ -394,8 +456,18 @@ fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, r: Re
         aw
     };
     let app = if n.app.trim().is_empty() { t(v.lang, Key::Notification) } else { n.app.as_str() };
-    let app = fonts.fit(app, small, Weight::Bold, (rt - l - age_w - 10.0 * s).max(0.0));
-    fonts.draw(pm, &app, l, baseline(line1, small), small, Weight::Bold, DIM.with_alpha(a));
+    // a stack says how many it holds next to the app
+    let badge = stack.map(|(_, c)| c.to_string());
+    let badge_w = badge.as_ref().map_or(0.0, |b| fonts.measure(b, small * 0.92, Weight::Bold) + 12.0 * s + 6.0 * s);
+    let app = fonts.fit(app, small, Weight::Bold, (rt - l - age_w - badge_w - 10.0 * s).max(0.0));
+    let end = fonts.draw(pm, &app, l, baseline(line1, small), small, Weight::Bold, DIM.with_alpha(a));
+    if let Some(b) = badge {
+        let bx = end + 6.0 * s;
+        if let Some(p) = rrect(bx, line1 - 8.0 * s, badge_w - 6.0 * s, 16.0 * s, 8.0 * s) {
+            fill(pm, &p, TEXT.with_alpha(a * 0.2));
+        }
+        fonts.draw(pm, &b, bx + 6.0 * s, baseline(line1, small * 0.92), small * 0.92, Weight::Bold, TEXT.with_alpha(a));
+    }
     let title = if n.title.trim().is_empty() { n.body.as_str() } else { n.title.as_str() };
     let title = fonts.fit(&island_core::text::one_line(&[title]), px, Weight::Bold, rt - l);
     fonts.draw(pm, &title, l, baseline(y + 33.0 * s, px), px, Weight::Bold, TEXT.with_alpha(a));
@@ -403,7 +475,11 @@ fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, r: Re
         let body = fonts.fit(&island_core::text::one_line(&[n.body.as_str()]), px * 0.92, Weight::Regular, rt - l);
         fonts.draw(pm, &body, l, baseline(y + 49.0 * s, px * 0.92), px * 0.92, Weight::Regular, DIM.with_alpha(a));
     }
-    drawn.cards.push((r, n.id));
+    let e = match stack {
+        Some((app, _)) => AppEvent::ToggleGroup { app: app.to_string() },
+        None => AppEvent::NoteClicked { id: n.id },
+    };
+    drawn.targets.push((r, e));
 }
 
 /// The workspace pills, right-aligned at `right`; returns their width. `measure_only` draws nothing.
@@ -521,7 +597,28 @@ mod tests {
     }
 
     fn note(id: u64, body: &str) -> Note {
-        Note { id, app: "Build".into(), title: "done".into(), body: body.into(), at: 900 }
+        Note { id, app: format!("App{id}"), title: "done".into(), body: body.into(), at: 900 }
+    }
+
+    #[test]
+    fn a_stack_unfolds_on_a_click_and_its_head_folds_it() {
+        let slack = |id| Note { id, app: "Slack".into(), title: "hi".into(), body: "b".into(), at: 900 };
+        let mut st = AppState { hovered: true, notes: vec![slack(3), note(2, ""), slack(1)], ..AppState::default() };
+        assert_eq!(open_height(&st, 88.0), HEAD + CARD + STACK + CARD_SHORT + GAP + FOOT);
+        let mut pm = Pixmap::new(480, 400).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        let draw = |st: &AppState, pm: &mut Pixmap, fonts: &mut Fonts| {
+            let mut v = view(st, open_height(st, 88.0));
+            v.w = 460.0;
+            draw_island(pm, fonts, &v)
+        };
+        let d = draw(&st, &mut pm, &mut fonts);
+        assert_eq!(d.targets[0].1, AppEvent::ToggleGroup { app: "Slack".into() });
+        st.expanded = Some("Slack".into());
+        let d = draw(&st, &mut pm, &mut fonts);
+        let events: Vec<&AppEvent> = d.targets.iter().map(|t| &t.1).collect();
+        assert_eq!(events[..2], [&AppEvent::ClearGroup { app: "Slack".into() }, &AppEvent::ToggleGroup { app: "Slack".into() }]);
+        assert!(events.contains(&&AppEvent::NoteClicked { id: 1 }));
     }
 
     #[test]
@@ -568,14 +665,15 @@ mod tests {
         let mut v = view(&st, h);
         v.w = 460.0;
         let d = draw_island(&mut pm, &mut fonts, &v);
-        assert_eq!(d.cards.iter().map(|c| c.1).collect::<Vec<_>>(), vec![1, 2, 3]);
-        assert!(d.clear.is_some() && d.closes.is_empty());
-        // the pointer on the second card brings out its close button
-        let (r, _) = d.cards[1];
+        let events: Vec<&AppEvent> = d.targets.iter().map(|t| &t.1).collect();
+        assert_eq!(events, [&AppEvent::NoteClicked { id: 1 }, &AppEvent::NoteClicked { id: 2 }, &AppEvent::NoteClicked { id: 3 }, &AppEvent::ClearNotes]);
+        // the pointer on the second card brings out its close button, which wins over the card
+        let (r, _) = d.targets[1];
         v.pointer = Some((r.0 + 20.0, r.1 + 20.0));
         let d = draw_island(&mut pm, &mut fonts, &v);
-        assert_eq!(d.closes.iter().map(|c| c.1).collect::<Vec<_>>(), vec![2]);
-        assert_eq!(d.card_at(r.0 + 20.0, r.1 + 20.0), Some(2));
+        assert_eq!(d.at(r.0 + 20.0, r.1 + 20.0), Some(&AppEvent::NoteClicked { id: 2 }));
+        let close = d.targets.iter().find(|t| t.1 == AppEvent::NoteClosed { id: 2 }).expect("a close button").0;
+        assert_eq!(d.at(close.0 + 5.0, close.1 + 5.0), Some(&AppEvent::NoteClosed { id: 2 }));
     }
 
     #[test]
@@ -586,6 +684,6 @@ mod tests {
         let mut v = view(&st, 130.0);
         v.w = 460.0;
         let d = draw_island(&mut pm, &mut fonts, &v);
-        assert_eq!(d.cards.len(), 1);
+        assert_eq!(d.targets.len(), 1);
     }
 }

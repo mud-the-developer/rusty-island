@@ -131,17 +131,10 @@ impl Island {
         before != self.target(p)
     }
 
-    /// What a click at `p` would hit: a close button, "clear all", or a card.
+    /// What a click at `p` would do: close or open a card, fold a stack, clear.
     fn target(&self, p: Option<(f32, f32)>) -> Option<AppEvent> {
         let (x, y) = p?;
-        let d = &self.drawn;
-        if let Some((_, id)) = d.closes.iter().find(|(r, _)| inside(*r, x, y)) {
-            return Some(AppEvent::NoteClosed { id: *id });
-        }
-        if d.clear.is_some_and(|r| inside(r, x, y)) {
-            return Some(AppEvent::ClearNotes);
-        }
-        d.card_at(x, y).map(|id| AppEvent::NoteClicked { id })
+        self.drawn.at(x, y).cloned()
     }
 
     /// The event for a left click at (x, y).
@@ -235,7 +228,7 @@ mod notifications {
     use island_core::{Note, Snapshot};
 
     fn note(id: u64) -> Note {
-        Note { id, app: "Build".into(), title: format!("job {id}"), body: "finished".into(), at: 0 }
+        Note { id, app: format!("App{id}"), title: format!("job {id}"), body: "finished".into(), at: 0 }
     }
 
     #[test]
@@ -245,7 +238,7 @@ mod notifications {
         i.event(AppEvent::HoverChanged(true));
         while i.frame(13.3) {}
         assert!(i.size().1 > 200, "room for three cards: {:?}", i.size());
-        let (r, id) = i.drawn.cards[0];
+        let (r, AppEvent::NoteClicked { id }) = i.drawn.targets[0].clone() else { panic!("{:?}", i.drawn.targets) };
         let (x, y) = (r.0 + 30.0, r.1 + 30.0);
         assert!(i.set_pointer(Some((x, y))), "the card lights up");
         assert!(!i.set_pointer(Some((x + 1.0, y))), "same card, nothing to redraw");

@@ -3,7 +3,8 @@
 //! feedback is a kind, not a Korean string (the renderer translates it); the snapshot is the typed [`Snapshot`].
 //!
 //! Notifications work as on a phone: a new one drops down as a banner for a few seconds, the notch keeps an unread
-//! dot, and hovering opens the whole list (the system's notification center), newest first, to open or clear.
+//! dot, and hovering opens the whole list (the system's notification center), newest first, to open or clear. Two or
+//! more from one app fold into a stack that opens on a click.
 
 use crate::{Media, Note, Snapshot};
 
@@ -34,8 +35,10 @@ pub struct AppState {
     pub fresh: Vec<Note>,
     /// How many came since the list was last looked at.
     pub unread: usize,
-    /// The first notification shown in the open list.
+    /// The first row shown in the open list.
     pub scroll: usize,
+    /// The app whose stack is unfolded.
+    pub expanded: Option<String>,
     /// Whether a snapshot came yet: what is there at start is not news.
     pub started: bool,
     pub feedback: Option<Feedback>,
@@ -56,6 +59,7 @@ impl Default for AppState {
             fresh: Vec::new(),
             unread: 0,
             scroll: 0,
+            expanded: None,
             started: false,
             feedback: None,
             auto_open_until_ms: None,
@@ -65,18 +69,36 @@ impl Default for AppState {
     }
 }
 
-/// What the open island lists.
+/// A row of the open list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row<'a> {
+    Note(&'a Note),
+    /// Two or more from one app, folded: the newest on top.
+    Stack {
+        app: &'a str,
+        newest: &'a Note,
+        count: usize,
+    },
+    /// The head of an unfolded stack, above its notifications.
+    Head {
+        app: &'a str,
+        count: usize,
+    },
+}
+
+/// What the open island lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Listing<'a> {
     /// No notifications on show: the front app or the media.
     None,
     /// The banner of new ones; `more` did not fit.
     Banner { notes: &'a [Note], more: usize },
-    /// The notification center while hovered: `above` and `below` are scrolled out of view.
-    Center { notes: &'a [Note], above: usize, below: usize, total: usize },
+    /// The notification center while hovered: `above` and `below` rows are scrolled out of view; `total`
+    /// notifications in all.
+    Center { rows: Vec<Row<'a>>, above: usize, below: usize, total: usize },
 }
 
-/// Cards the banner shows at most; cards the open list shows at once.
+/// Cards the banner shows at most; rows the open list shows at once.
 pub const BANNER_CARDS: usize = 3;
 pub const LIST_CARDS: usize = 4;
 
@@ -84,15 +106,47 @@ impl AppState {
     #[must_use]
     pub fn listing(&self) -> Listing<'_> {
         if self.hovered && !self.notes.is_empty() {
-            let start = self.scroll.min(self.notes.len().saturating_sub(LIST_CARDS));
-            let end = (start + LIST_CARDS).min(self.notes.len());
-            Listing::Center { notes: &self.notes[start..end], above: start, below: self.notes.len() - end, total: self.notes.len() }
+            let mut rows = self.rows();
+            let start = self.scroll.min(rows.len().saturating_sub(LIST_CARDS));
+            let end = (start + LIST_CARDS).min(rows.len());
+            let below = rows.len() - end;
+            rows.truncate(end);
+            rows.drain(..start);
+            Listing::Center { rows, above: start, below, total: self.notes.len() }
         } else if !self.hovered && !self.fresh.is_empty() && self.feedback.is_none() {
             let n = self.fresh.len().min(BANNER_CARDS);
             Listing::Banner { notes: &self.fresh[..n], more: self.fresh.len() - n }
         } else {
             Listing::None
         }
+    }
+
+    /// Every row of the list: apps in the order of their newest notification, one stack per app with two or more.
+    #[must_use]
+    pub fn rows(&self) -> Vec<Row<'_>> {
+        let mut groups: Vec<(&str, Vec<&Note>)> = Vec::new();
+        for n in &self.notes {
+            match groups.iter_mut().find(|g| g.0 == n.app) {
+                Some(g) => g.1.push(n),
+                None => groups.push((&n.app, vec![n])),
+            }
+        }
+        let mut rows = Vec::new();
+        for (app, notes) in groups {
+            if notes.len() == 1 {
+                rows.push(Row::Note(notes[0]));
+            } else if self.expanded.as_deref() == Some(app) {
+                rows.push(Row::Head { app, count: notes.len() });
+                rows.extend(notes.into_iter().map(Row::Note));
+            } else {
+                rows.push(Row::Stack { app, newest: notes[0], count: notes.len() });
+            }
+        }
+        rows
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.rows().len().saturating_sub(LIST_CARDS)
     }
 }
 
@@ -131,6 +185,14 @@ pub enum AppEvent {
     /// The wheel over the list.
     ScrollNotes {
         down: bool,
+    },
+    /// A stack was clicked (or its head's fold button): unfold it, or fold it again.
+    ToggleGroup {
+        app: String,
+    },
+    /// Clear every notification of one app.
+    ClearGroup {
+        app: String,
     },
 }
 
@@ -171,7 +233,10 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
                 next.unread = 0;
                 next.scroll = 0;
                 next.fresh.clear();
-            } else if next.feedback.is_none() {
+            } else {
+                next.expanded = None;
+            }
+            if !hovered && next.feedback.is_none() {
                 // the banner was read while hovered: nothing is left to stay open for
                 next.auto_open_until_ms = None;
             }
@@ -187,7 +252,7 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
                 if state.started { snapshot.notes.iter().filter(|n| !state.notes.iter().any(|o| o.id == n.id)).cloned().collect() } else { Vec::new() };
             next.notes = snapshot.notes;
             next.started = true;
-            next.scroll = next.scroll.min(next.notes.len().saturating_sub(LIST_CARDS));
+            settle(&mut next);
             if !new.is_empty() {
                 for n in &new {
                     effects.push(Effect::DismissNotification { id: n.id, delay_ms: NOTIFICATION_DISMISS_DELAY_MS, auto: true });
@@ -252,8 +317,24 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             sync_mode(&mut next, 0);
         }
         AppEvent::ScrollNotes { down } => {
-            let max = next.notes.len().saturating_sub(LIST_CARDS);
-            next.scroll = if down { (next.scroll + 1).min(max) } else { next.scroll.saturating_sub(1) };
+            next.scroll = if down { (next.scroll + 1).min(next.max_scroll()) } else { next.scroll.saturating_sub(1) };
+        }
+        AppEvent::ToggleGroup { app } => {
+            if next.expanded.as_deref() == Some(app.as_str()) {
+                next.expanded = None;
+            } else {
+                // unfold, and bring its head to the top of the view
+                let at = next.rows().iter().position(|r| matches!(r, Row::Stack { app: a, .. } if *a == app));
+                next.expanded = Some(app);
+                next.scroll = at.unwrap_or(next.scroll);
+            }
+            settle(&mut next);
+        }
+        AppEvent::ClearGroup { app } => {
+            for id in next.notes.iter().filter(|n| n.app == app).map(|n| n.id).collect::<Vec<_>>() {
+                forget(&mut next, &mut effects, id);
+            }
+            sync_mode(&mut next, 0);
         }
     }
     (next, effects)
@@ -263,8 +344,18 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
 fn forget(state: &mut AppState, effects: &mut Vec<Effect>, id: u64) {
     state.notes.retain(|n| n.id != id);
     state.fresh.retain(|n| n.id != id);
-    state.scroll = state.scroll.min(state.notes.len().saturating_sub(LIST_CARDS));
+    settle(state);
     effects.push(Effect::DismissNotification { id, delay_ms: 0, auto: false });
+}
+
+/// After the list changed: an unfolded app with fewer than two left is no stack, and the view stays on the list.
+fn settle(state: &mut AppState) {
+    if let Some(app) = &state.expanded
+        && state.notes.iter().filter(|n| &n.app == app).count() < 2
+    {
+        state.expanded = None;
+    }
+    state.scroll = state.scroll.min(state.max_scroll());
 }
 
 fn sync_mode(state: &mut AppState, now_ms: u64) {
@@ -291,7 +382,11 @@ mod tests {
     use super::*;
 
     fn note(id: u64, title: &str) -> Note {
-        Note { id, app: "Build".into(), title: title.into(), body: String::new(), at: 0 }
+        Note { id, app: format!("App{id}"), title: title.into(), body: String::new(), at: 0 }
+    }
+
+    fn from(id: u64, app: &str) -> Note {
+        Note { id, app: app.into(), title: "t".into(), body: String::new(), at: 0 }
     }
 
     fn snap(notes: Vec<Note>) -> Snapshot {
@@ -355,13 +450,54 @@ mod tests {
         let (s, _) = arrive((1..=3).map(|i| note(i, "o")).collect(), vec![note(9, "new"), note(8, "new")], 0);
         let (s, _) = reduce(&s, AppEvent::HoverChanged(true));
         assert_eq!(s.unread, 0);
-        let Listing::Center { notes, above, below, total } = s.listing() else { panic!() };
-        assert_eq!((notes.len(), above, below, total), (LIST_CARDS, 0, 1, 5));
-        assert_eq!(notes[0].id, 9);
+        let Listing::Center { rows, above, below, total } = s.listing() else { panic!() };
+        assert_eq!((rows.len(), above, below, total), (LIST_CARDS, 0, 1, 5));
+        assert_eq!(rows[0], Row::Note(&s.notes[0]));
+        assert_eq!(s.notes[0].id, 9);
         let (s, _) = reduce(&s, AppEvent::ScrollNotes { down: true });
         let (s, _) = reduce(&s, AppEvent::ScrollNotes { down: true });
         let Listing::Center { above, below, .. } = s.listing() else { panic!() };
         assert_eq!((above, below), (1, 0), "stops at the end");
+    }
+
+    #[test]
+    fn one_app_folds_into_a_stack_that_opens_and_closes() {
+        let notes = vec![from(5, "Slack"), from(4, "Mail"), from(3, "Slack"), from(2, "Slack"), from(1, "Mail")];
+        let (s, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(notes), now_ms: 0 });
+        let (s, _) = reduce(&s, AppEvent::HoverChanged(true));
+        let rows = s.rows();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0], Row::Stack { app: "Slack", newest, count: 3 } if newest.id == 5));
+        assert!(matches!(rows[1], Row::Stack { app: "Mail", count: 2, .. }));
+
+        let (s, _) = reduce(&s, AppEvent::ToggleGroup { app: "Mail".into() });
+        let kinds: Vec<String> = s
+            .rows()
+            .iter()
+            .map(|r| match r {
+                Row::Note(n) => n.id.to_string(),
+                Row::Stack { app, .. } => format!("stack {app}"),
+                Row::Head { app, .. } => format!("head {app}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["stack Slack", "head Mail", "4", "1"]);
+        assert_eq!(s.scroll, 0, "four rows fit: nothing to scroll");
+
+        let (s2, _) = reduce(&s, AppEvent::ToggleGroup { app: "Mail".into() });
+        assert_eq!(s2.rows().len(), 2, "folded again");
+        let (s3, _) = reduce(&s, AppEvent::HoverChanged(false));
+        assert_eq!(s3.expanded, None, "folds when the pointer leaves");
+    }
+
+    #[test]
+    fn clearing_a_stack_removes_all_of_its_app() {
+        let notes = vec![from(3, "Slack"), from(2, "Mail"), from(1, "Slack")];
+        let (s, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(notes), now_ms: 0 });
+        let (s, _) = reduce(&s, AppEvent::ToggleGroup { app: "Slack".into() });
+        let (s, fx) = reduce(&s, AppEvent::ClearGroup { app: "Slack".into() });
+        assert_eq!(s.notes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(fx.len(), 2);
+        assert_eq!(s.expanded, None);
     }
 
     #[test]
