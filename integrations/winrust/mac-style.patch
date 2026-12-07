@@ -711,7 +711,7 @@ index 0710977..f67446c 100644
                          let store = wstr(&app.1).starts_with("shell:");
                          text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
 diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
-index f70b9d0..cc6662b 100644
+index f70b9d0..bcc015d 100644
 --- a/plugins/topbar/src/main.rs
 +++ b/plugins/topbar/src/main.rs
 @@ -31,6 +31,8 @@ mod shot;
@@ -926,16 +926,96 @@ index f70b9d0..cc6662b 100644
      PINS.with_borrow_mut(|pins| {
          for pin in pins.iter_mut() {
              let icon = lnk_icon(&pin.lnk, &pin.target);
-@@ -1243,7 +1299,7 @@ unsafe fn win_icon(w: HWND) -> HICON {
+@@ -1243,10 +1299,87 @@ unsafe fn win_icon(w: HWND) -> HICON {
          }
          return own(w);
      }
 -    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, icon_px())));
++    let id = win_aumid(w);
++    if is_web_app(&id) {
++        // an app installed from the browser runs as brave.exe / chrome.exe: the browser's icon would be the wrong one
++        let ic = web_app(&id).1;
++        return if ic.is_null() { own(w) } else { ic };
++    }
 +    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, load_px())));
      if ic.is_null() { own(w) } else { ic }
  }
  
-@@ -1273,7 +1329,7 @@ unsafe fn store_icon(frame: HWND) -> HICON {
++/// An app installed from Chrome, Edge or Brave ("Install as app"): it runs as the browser's exe but carries its own
++/// AppUserModelID, "<browser>._crx_<app id>".
++pub(crate) fn is_web_app(aumid: &str) -> bool {
++    aumid.contains("._crx_")
++}
++
++thread_local! {
++    static WEB_APPS: RefCell<HashMap<String, (Option<String>, HICON)>> = RefCell::new(HashMap::new()); // AppUserModelID -> (name, icon)
++}
++
++/// The name and icon the Start menu shows for an installed web app (`shell:AppsFolder\<AppUserModelID>`, where the
++/// browser registers it); cached. (None, null) if the shell does not know it.
++pub(crate) unsafe fn web_app(aumid: &str) -> (Option<String>, HICON) {
++    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
++    if let Some(v) = WEB_APPS.with_borrow(|m| m.get(aumid).cloned()) {
++        return v;
++    }
++    let path = format!(r"shell:AppsFolder\{aumid}");
++    let name = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(&path).as_ptr()), None).ok().and_then(|item| {
++        let p = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
++        let s = p.to_string().ok();
++        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
++        s.filter(|s| !s.is_empty())
++    });
++    let v = match name {
++        Some(n) => (Some(n), item_icon(&path, load_px())),
++        // a second install of the same site ("Paseo (1)") is left out of AppsFolder: find its Start menu shortcut
++        None => match web_app_lnk(aumid) {
++            Some(lnk) => {
++                let stem = std::path::Path::new(&lnk).file_stem().unwrap_or_default().to_string_lossy().into_owned();
++                (Some(strip_copy_no(&stem).to_string()), item_icon(&lnk, load_px()))
++            }
++            None => (None, null_mut()),
++        },
++    };
++    WEB_APPS.with_borrow_mut(|m| m.insert(aumid.to_string(), v.clone()));
++    v
++}
++
++/// The Start menu shortcut (all users' or this user's) that carries `aumid`, searched a few folders deep.
++unsafe fn web_app_lnk(aumid: &str) -> Option<String> {
++    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<std::path::PathBuf>) {
++        let Ok(rd) = std::fs::read_dir(dir) else { return };
++        for e in rd.flatten() {
++            let p = e.path();
++            if p.is_dir() {
++                if depth < 3 {
++                    walk(&p, depth + 1, out);
++                }
++            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
++                out.push(p);
++            }
++        }
++    }
++    let mut lnks = Vec::new();
++    for var in ["APPDATA", "ProgramData"] {
++        if let Some(root) = std::env::var_os(var) {
++            walk(&std::path::Path::new(&root).join(r"Microsoft\Windows\Start Menu\Programs"), 0, &mut lnks);
++        }
++    }
++    lnks.into_iter().map(|p| p.to_string_lossy().into_owned()).find(|p| lnk_aumid(&wide(p)).eq_ignore_ascii_case(aumid))
++}
++
++/// "Paseo (1)" -> "Paseo": the browser numbers a second shortcut of the same name.
++fn strip_copy_no(s: &str) -> &str {
++    match s.rsplit_once(" (") {
++        Some((head, tail)) if tail.ends_with(')') && tail[..tail.len() - 1].chars().all(|c| c.is_ascii_digit()) && tail.len() > 1 => head,
++        _ => s,
++    }
++}
++
+ fn is_host(exe: &str) -> bool {
+     const HOSTS: [&str; 8] = ["applicationframehost.exe", "javaw.exe", "java.exe", "pythonw.exe", "python.exe", "mmc.exe", "rundll32.exe", "dllhost.exe"];
+     HOSTS.iter().any(|h| exe.rsplit('\\').next() == Some(*h))
+@@ -1273,7 +1406,7 @@ unsafe fn store_icon(frame: HWND) -> HICON {
          return null_mut();
      }
      let id = format!(r"shell:AppsFolder\{}", wstr_of(&buf));
@@ -944,7 +1024,7 @@ index f70b9d0..cc6662b 100644
  }
  
  /// "c:\program files\windowsapps\claude_5.1.0.0_x64__pzs8\app\claude.exe" -> ("claude_pzs8", "app\claude.exe"):
-@@ -1779,7 +1835,7 @@ fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
+@@ -1779,7 +1912,7 @@ fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
  unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
      SelectObject(dc, f_glyph);
      let all = [
@@ -953,7 +1033,7 @@ index f70b9d0..cc6662b 100644
          (SEARCH, l.lead_pos(SEARCH), l.bw, "\u{E721}"),
          (TASKVIEW, l.lead_pos(TASKVIEW), l.bw, "\u{E7C4}"),
      ];
-@@ -1905,7 +1961,7 @@ fn layout(w: i32) -> Layout {
+@@ -1905,7 +2038,7 @@ fn layout(w: i32) -> Layout {
      let btns_len = BTNS.with_borrow(|b| b.len()) as i32;
      let lead = lead_keys().len() as i32;
      let total_n = btns_len + lead; // + the search and Task View slots
@@ -962,7 +1042,7 @@ index f70b9d0..cc6662b 100644
      let group_n = total_n - i32::from(sl);
      // centered on search + (Start if not pinned left) + pins only: opening an unpinned window adds a button on the right instead of shifting left
      let fixed = (PINS.with_borrow(|p| p.len()) as i32 + lead + if sl { 0 } else { 1 }).min(group_n);
-@@ -1918,9 +1974,15 @@ fn layout(w: i32) -> Layout {
+@@ -1918,9 +2051,15 @@ fn layout(w: i32) -> Layout {
      } else {
          (0, sc(GEAR_X.0))
      };
@@ -980,7 +1060,7 @@ index f70b9d0..cc6662b 100644
      Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
  }
  
-@@ -1929,7 +1991,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+@@ -1929,7 +2068,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
      GetClientRect(hwnd, &mut r);
      // a side bar runs the same layout along its height
      let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
@@ -992,7 +1072,7 @@ index f70b9d0..cc6662b 100644
      if sl {
          if x < l.start_x + l.bw {
              return 0; // Start reaches all the way to the screen corner
-@@ -1960,7 +2025,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+@@ -1960,7 +2102,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
      if x >= l.apps.0 {
          return TAPP + (x - l.apps.0) / sc(24);
      }
@@ -1004,7 +1084,7 @@ index f70b9d0..cc6662b 100644
      let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
      if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
  }
-@@ -2176,6 +2244,7 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
+@@ -2176,6 +2321,7 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
  unsafe fn fs_update(hwnd: HWND) {
      second::update(hwnd);
      let fs = fs_settled(fullscreen_now(hwnd));
@@ -1012,7 +1092,7 @@ index f70b9d0..cc6662b 100644
      // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
      // edges all the time); Win opens Start, which brings the bar with it
      let mut pt = POINT { x: 0, y: 0 };
-@@ -2204,7 +2273,7 @@ unsafe fn fs_update(hwnd: HWND) {
+@@ -2204,7 +2350,7 @@ unsafe fn fs_update(hwnd: HWND) {
      }
      // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
      // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
@@ -1021,7 +1101,7 @@ index f70b9d0..cc6662b 100644
      if FS_POLL.replace(poll) != poll {
          if poll {
              SetTimer(hwnd, 3, 250, None);
-@@ -2222,7 +2291,8 @@ thread_local! {
+@@ -2222,7 +2368,8 @@ thread_local! {
  /// The dock is in the way of the window in front (one dragged down under it): it hides like over the
  /// desktop and comes back when the pointer touches the bottom edge.
  unsafe fn dock_covered() -> bool {
@@ -1031,7 +1111,7 @@ index f70b9d0..cc6662b 100644
          return false;
      }
      let fg = GetForegroundWindow();
-@@ -2414,6 +2484,7 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
+@@ -2414,6 +2561,7 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
          SIG.set((s, 0));
          InvalidateRect(hwnd, null(), 0);
          second::invalidate();
@@ -1039,7 +1119,7 @@ index f70b9d0..cc6662b 100644
      } else if tick {
          SIG.set((s, quiet + 1));
      }
-@@ -2616,6 +2687,13 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
+@@ -2616,6 +2764,13 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
      bmp = CreateCompatibleBitmap(wdc, cr.right, h);
      SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
      BG.set((dc, bmp, key));
@@ -1053,7 +1133,7 @@ index f70b9d0..cc6662b 100644
      // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
      let lit = mix(pal().bg, pal().text, 0.045);
      if vert() {
-@@ -2641,6 +2719,99 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
+@@ -2641,6 +2796,99 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
      dc
  }
  
@@ -1153,7 +1233,7 @@ index f70b9d0..cc6662b 100644
  fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
      key_of((scale.to_bits(), ui, icon, icon_size))
  }
-@@ -2649,7 +2820,9 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
+@@ -2649,7 +2897,9 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
  unsafe fn bar_fonts() -> [HFONT; 4] {
      let icon_size = i18n::style::icon_size();
      let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
@@ -1164,7 +1244,7 @@ index f70b9d0..cc6662b 100644
      let (fonts, k) = FONTS.get();
      if k == key {
          return fonts;
-@@ -2658,7 +2831,7 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
+@@ -2658,7 +2908,7 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
          DeleteObject(f);
      });
      let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
@@ -1173,7 +1253,7 @@ index f70b9d0..cc6662b 100644
      let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
      let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
      FONTS.set((fonts, key));
-@@ -2672,19 +2845,120 @@ unsafe fn paint(hwnd: HWND) {
+@@ -2672,19 +2922,120 @@ unsafe fn paint(hwnd: HWND) {
      GetClientRect(hwnd, &mut cr);
      let h = cr.bottom;
      BUSY.set(false);
@@ -1301,7 +1381,7 @@ index f70b9d0..cc6662b 100644
      }
      let l = layout(cr.right);
      let fg = GetForegroundWindow();
-@@ -2694,16 +2968,25 @@ unsafe fn paint(hwnd: HWND) {
+@@ -2694,16 +3045,25 @@ unsafe fn paint(hwnd: HWND) {
      let hot = HOT.get();
      let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
  
@@ -1329,7 +1409,7 @@ index f70b9d0..cc6662b 100644
              if th > 0.01 || ta > 0.01 || tp > 0.0 {
                  fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
              }
-@@ -2744,10 +3027,16 @@ unsafe fn paint(hwnd: HWND) {
+@@ -2744,10 +3104,16 @@ unsafe fn paint(hwnd: HWND) {
                  }
              }
          }
@@ -1348,7 +1428,7 @@ index f70b9d0..cc6662b 100644
  
      // tray apps
      glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
-@@ -2807,23 +3096,15 @@ unsafe fn paint(hwnd: HWND) {
+@@ -2807,23 +3173,15 @@ unsafe fn paint(hwnd: HWND) {
      let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
      glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
      let (tm, dt) = clock_texts();
@@ -1377,7 +1457,7 @@ index f70b9d0..cc6662b 100644
  }
  
  // ---------- input ----------
-@@ -3527,6 +3808,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+@@ -3527,6 +3885,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
          POW_R | POW_S if left => power_click(h),
          POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
          KEYB if left => fly::touch_keyboard(),
@@ -1389,7 +1469,7 @@ index f70b9d0..cc6662b 100644
          GEAR => style_menu(),
          TAPP..=-900 => {
              let slot = (h - TAPP) as usize;
-@@ -3550,6 +3836,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
+@@ -3550,6 +3913,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
              match (wins.first(), left) {
                  // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                  (None, true) => lnk.iter().for_each(|l| {
@@ -1400,7 +1480,7 @@ index f70b9d0..cc6662b 100644
                      PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
                      open(l)
                  }),
-@@ -3601,8 +3891,9 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
+@@ -3601,8 +3968,9 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
  /// Screen x of the middle of a bar element, for its tooltip and menus.
  unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
      // along the bar: screen x for a bottom bar, screen y for a side bar
@@ -1411,7 +1491,7 @@ index f70b9d0..cc6662b 100644
          SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
          CLOCK => (l.clock.0 + l.clock.1) / 2,
          SHOWDESK => l.clock.1 + sc(3),
-@@ -3617,6 +3908,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
+@@ -3617,6 +3985,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
  }
  
  unsafe fn bar_layout(hwnd: HWND) -> Layout {
@@ -1421,7 +1501,7 @@ index f70b9d0..cc6662b 100644
      let mut r: RECT = zeroed();
      GetClientRect(hwnd, &mut r);
      layout(if vert() { r.bottom } else { r.right })
-@@ -3666,8 +3960,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3666,8 +4037,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              let h = HOT.get();
              if h != NONE && !fly::any_open() {
                  let cx = tip_cx(&bar_layout(hwnd), h);
@@ -1434,7 +1514,7 @@ index f70b9d0..cc6662b 100644
                      thumbs::hide_preview();
                      show_tip(tip_text(h), cx);
                  }
-@@ -3694,11 +3990,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3694,11 +4067,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_TIMER if wp == 4 => {
              InvalidateRect(hwnd, null(), 0);
          }
@@ -1458,7 +1538,7 @@ index f70b9d0..cc6662b 100644
          WIN_V => {
              let (x, w) = bar_x_w();
              hist::show(hwnd, x + w / 2);
-@@ -3753,6 +4059,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3753,6 +4136,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_MOUSEMOVE => {
              let x = (lp & 0xffff) as i16 as i32;
              let y = (lp >> 16) as i16 as i32;
@@ -1466,7 +1546,7 @@ index f70b9d0..cc6662b 100644
              BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
              let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
              if let Some(from) = moving {
-@@ -3764,10 +4071,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3764,10 +4148,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
              let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
              TrackMouseEvent(&mut tme);
@@ -1482,7 +1562,7 @@ index f70b9d0..cc6662b 100644
                  }
                  InvalidateRect(hwnd, null(), 0);
              }
-@@ -3775,6 +4086,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3775,6 +4163,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_MOUSELEAVE => {
              hide_tip(hwnd);
              HOT.set(-1);
@@ -1490,7 +1570,7 @@ index f70b9d0..cc6662b 100644
              InvalidateRect(hwnd, null(), 0);
          }
          WM_MOUSEWHEEL => {
-@@ -3790,6 +4102,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3790,6 +4179,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
          WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
              let x = (lp & 0xffff) as i16 as i32;
              let y = (lp >> 16) as i16 as i32;
@@ -1498,7 +1578,7 @@ index f70b9d0..cc6662b 100644
              let h = hit(hwnd, x, y);
              if msg == WM_LBUTTONDOWN {
                  if let Some(button) = button_key(h) {
-@@ -3849,6 +4162,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+@@ -3849,6 +4239,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
              SHAppBarMessage(ABM_REMOVE, &mut ab);
              set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
              second::release();
@@ -1506,7 +1586,7 @@ index f70b9d0..cc6662b 100644
              show_taskbar(OLD_STATE.get());
              forget_taskbar_state();
              DestroyWindow(HOST.replace(null_mut()));
-@@ -3915,8 +4229,9 @@ fn main() {
+@@ -3915,8 +4306,9 @@ fn main() {
          SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
          SetProcessDPIAware();
          let dc = GetDC(null_mut());
@@ -1517,12 +1597,28 @@ index f70b9d0..cc6662b 100644
          SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()));
          load_pins();
          fly::init(GetModuleHandleW(null()));
+@@ -4033,6 +4425,15 @@ mod pin_match_tests {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn a_numbered_shortcut_keeps_its_name() {
++        assert_eq!(super::strip_copy_no("Paseo (1)"), "Paseo");
++        assert_eq!(super::strip_copy_no("Paseo"), "Paseo");
++        assert_eq!(super::strip_copy_no("Notes (work)"), "Notes (work)");
++        assert!(super::is_web_app("brave._crx_dkjlmcbcgdiafkolmhofachfno"));
++        assert!(!super::is_web_app("brave"));
++    }
++
+     #[test]
+     fn work_area_fights_end() {
+         let mut g = (0, 0);
 diff --git a/plugins/topbar/src/mb.rs b/plugins/topbar/src/mb.rs
 new file mode 100644
-index 0000000..8063c05
+index 0000000..d2db513
 --- /dev/null
 +++ b/plugins/topbar/src/mb.rs
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,233 @@
 +//! topbar: the Mac style's menu bar, a thin frosted strip across the top of the primary monitor. It holds the system side
 +//! of the bar (style gear, the active app's name, tray icons, language, network / volume / battery, the clock); the dock
 +//! at the bottom keeps only the apps and the trash.
@@ -1647,6 +1743,12 @@ index 0000000..8063c05
 +    let pin = BTNS.with_borrow(|b| b.iter().find(|b| b.wins.contains(&fg)).and_then(|b| b.pin)).and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| wstr_of(&x.lnk))));
 +    let exe = exe_of(fg);
 +    if pin.is_none() {
++        let id = win_aumid(fg);
++        if is_web_app(&id) {
++            if let Some(n) = web_app(&id).0 {
++                return n; // "Paseo", not "Brave"
++            }
++        }
 +        if let Some(d) = description(&exe) {
 +            return d;
 +        }
