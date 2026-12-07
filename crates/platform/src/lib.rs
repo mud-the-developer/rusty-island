@@ -10,9 +10,10 @@ use island_core::{
     island::{AppEvent, AppState, Effect, UiMode, reduce},
     spring::Spring,
 };
-use island_draw::{FontSpec, Fonts, IslandView, Pixmap, draw_island};
+use island_draw::{Drawn, FontSpec, Fonts, IslandView, Pixmap, draw_island, inside, open_height};
 
-/// The notch's sizes at 100 % scale. The compact one is as tall as WinRust's 28 px Mac menu bar.
+/// The notch's sizes at 100 % scale. The compact one is as tall as WinRust's 28 px Mac menu bar; the open one grows
+/// taller when it lists notifications.
 pub const COMPACT: (f32, f32) = (190.0, 28.0);
 pub const OPEN: (f32, f32) = (460.0, 88.0);
 
@@ -25,7 +26,8 @@ pub struct Island {
     w: Spring,
     h: Spring,
     pm: Pixmap,
-    rect: (f32, f32, f32, f32),
+    drawn: Drawn,
+    pointer: Option<(f32, f32)>,
 }
 
 impl Island {
@@ -41,11 +43,12 @@ impl Island {
             w: Spring::new(COMPACT.0 * scale),
             h: Spring::new(COMPACT.1 * scale),
             pm,
-            rect: (0.0, 0.0, 0.0, 0.0),
+            drawn: Drawn::default(),
+            pointer: None,
         }
     }
 
-    /// The surface size: room for the open pill.
+    /// The surface size: room for the pill as it is and as it is going to be.
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         (self.pm.width(), self.pm.height())
@@ -86,9 +89,13 @@ impl Island {
 
     /// Advances the springs by `dt_ms` and draws. Returns true while the pill is still moving.
     pub fn frame(&mut self, dt_ms: f32) -> bool {
-        let (tw, th) = if self.state.mode == UiMode::Open { OPEN } else { COMPACT };
+        let (tw, th) = if self.state.mode == UiMode::Open { (OPEN.0, open_height(&self.state, OPEN.1)) } else { COMPACT };
         let moving_w = self.w.step(tw * self.scale, dt_ms);
         let moving_h = self.h.step(th * self.scale, dt_ms);
+        let want = canvas_h(self.scale, self.h.value.max(th * self.scale));
+        if self.pm.height() != want {
+            self.pm = Pixmap::new(self.pm.width(), want).expect("a surface of a few hundred pixels");
+        }
         let view = IslandView {
             state: &self.state,
             lang: self.lang,
@@ -98,8 +105,10 @@ impl Island {
             open_h: OPEN.1 * self.scale,
             scale: self.scale,
             font_px: self.config.island.font_px,
+            now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
+            pointer: self.pointer,
         };
-        self.rect = draw_island(&mut self.pm, &mut self.fonts, &view);
+        self.drawn = draw_island(&mut self.pm, &mut self.fonts, &view);
         moving_w || moving_h
     }
 
@@ -112,15 +121,59 @@ impl Island {
     /// Whether (x, y) on the surface is on the pill.
     #[must_use]
     pub fn hit(&self, x: f32, y: f32) -> bool {
-        let (rx, ry, rw, rh) = self.rect;
-        x >= rx && x < rx + rw && y >= ry && y < ry + rh
+        inside(self.drawn.rect, x, y)
+    }
+
+    /// The pointer moved to (x, y), or left (None). True when that changes what is drawn (a card lights up).
+    pub fn set_pointer(&mut self, p: Option<(f32, f32)>) -> bool {
+        let before = self.target(self.pointer);
+        self.pointer = p;
+        before != self.target(p)
+    }
+
+    /// What a click at `p` would hit: a close button, "clear all", or a card.
+    fn target(&self, p: Option<(f32, f32)>) -> Option<AppEvent> {
+        let (x, y) = p?;
+        let d = &self.drawn;
+        if let Some((_, id)) = d.closes.iter().find(|(r, _)| inside(*r, x, y)) {
+            return Some(AppEvent::NoteClosed { id: *id });
+        }
+        if d.clear.is_some_and(|r| inside(r, x, y)) {
+            return Some(AppEvent::ClearNotes);
+        }
+        d.card_at(x, y).map(|id| AppEvent::NoteClicked { id })
+    }
+
+    /// The event for a left click at (x, y).
+    #[must_use]
+    pub fn click(&self, x: f32, y: f32, now_ms: u64) -> AppEvent {
+        self.target(Some((x, y))).unwrap_or(AppEvent::PrimaryClick { now_ms })
+    }
+
+    /// The event for the wheel at (x, y): it scrolls the list over the cards, else switches workspaces.
+    #[must_use]
+    pub fn wheel(&self, x: f32, y: f32, up: bool, now_ms: u64) -> AppEvent {
+        if self.drawn.list.is_some_and(|r| inside(r, x, y)) && self.state.hovered {
+            AppEvent::ScrollNotes { down: !up }
+        } else if up {
+            AppEvent::ScrollUp { now_ms }
+        } else {
+            AppEvent::ScrollDown { now_ms }
+        }
     }
 }
 
 fn canvas(scale: f32) -> Pixmap {
     let w = ((OPEN.0 + 2.0 * island_draw::SHOULDER) * scale).ceil() as u32 + 4;
-    let h = (OPEN.1 * scale).ceil() as u32 + 4;
-    Pixmap::new(w, h).expect("a surface of a few hundred pixels")
+    Pixmap::new(w, canvas_h(scale, 0.0)).expect("a surface of a few hundred pixels")
+}
+
+/// Room for a pill `h` pixels tall: the plain open card's, or more in steps of 64 px so a growing list does not
+/// reallocate every frame.
+fn canvas_h(scale: f32, h: f32) -> u32 {
+    let min = (OPEN.1 * scale).ceil() as u32 + 4;
+    let need = h.ceil() as u32 + 4;
+    if need <= min { min } else { need.div_ceil(64) * 64 }
 }
 
 /// The fonts to try, regular and bold chains: a Latin UI face, then a Korean one.
@@ -177,6 +230,35 @@ mod tests {
 }
 
 #[cfg(test)]
+mod notifications {
+    use super::*;
+    use island_core::{Note, Snapshot};
+
+    fn note(id: u64) -> Note {
+        Note { id, app: "Build".into(), title: format!("job {id}"), body: "finished".into(), at: 0 }
+    }
+
+    #[test]
+    fn the_list_opens_taller_and_its_cards_take_clicks() {
+        let mut i = Island::new(Config::default(), Lang::En, Fonts::new(&[], &[]), 1.0);
+        i.event(AppEvent::SnapshotUpdated { snapshot: Snapshot { notes: (1..=3).map(note).collect(), ..Snapshot::default() }, now_ms: 0 });
+        i.event(AppEvent::HoverChanged(true));
+        while i.frame(13.3) {}
+        assert!(i.size().1 > 200, "room for three cards: {:?}", i.size());
+        let (r, id) = i.drawn.cards[0];
+        let (x, y) = (r.0 + 30.0, r.1 + 30.0);
+        assert!(i.set_pointer(Some((x, y))), "the card lights up");
+        assert!(!i.set_pointer(Some((x + 1.0, y))), "same card, nothing to redraw");
+        assert_eq!(i.click(x, y, 5), AppEvent::NoteClicked { id });
+        assert_eq!(i.wheel(x, y, false, 5), AppEvent::ScrollNotes { down: true });
+        assert_eq!(i.click(2.0, 2.0, 5), AppEvent::PrimaryClick { now_ms: 5 });
+        i.event(AppEvent::HoverChanged(false));
+        while i.frame(13.3) {}
+        assert_eq!(i.size().1, canvas_h(1.0, 0.0), "back to the small surface");
+    }
+}
+
+#[cfg(test)]
 mod back_to_compact {
     use super::*;
 
@@ -192,6 +274,6 @@ mod back_to_compact {
         }
         let w = i.size().0 as usize;
         let alpha = i.pixels()[(14 * w + w / 2) * 4 + 3];
-        assert!(alpha > 240, "alpha {alpha} after {n} frames, rect {:?}", i.rect);
+        assert!(alpha > 240, "alpha {alpha} after {n} frames, rect {:?}", i.drawn.rect);
     }
 }

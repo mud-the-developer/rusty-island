@@ -28,6 +28,26 @@ fn bmp(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
     std::fs::write(path, out).unwrap();
 }
 
+/// A few made-up notifications, newest first.
+fn notes_snap() -> Snapshot {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let n = |id, app: &str, title: &str, body: &str, ago| Note { id, app: app.into(), title: title.into(), body: body.into(), at: now - ago };
+    Snapshot {
+        app: "Code".into(),
+        title: "main.rs — rusty-island".into(),
+        media: Some(Media { title: "밤양갱".into(), artist: "비비 (BIBI)".into(), playing: true }),
+        notes: vec![
+            n(5, "Claude Code", "✅ cargo test finished in 2m05s", "all 25 passed", 20),
+            n(4, "Slack", "디자인 리뷰", "노치 목록 시안 올렸어요, 확인 부탁해요", 140),
+            n(3, "Outlook", "Weekly sync moved to 3 PM", "", 1_900),
+            n(2, "Windows Security", "Scan finished", "No threats found", 7_400),
+            n(1, "Calendar", "Lunch", "12:30 · 2F", 30_000),
+        ],
+        workspaces: vec!["1".into(), "2".into()],
+        ..Snapshot::default()
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = std::path::PathBuf::from(args.next().unwrap_or_else(|| ".".into()));
@@ -48,21 +68,14 @@ fn main() {
             },
             true,
         ),
-        (
-            "note",
-            Lang::En,
-            Snapshot {
-                app: "Code".into(),
-                title: "main.rs — rusty-island".into(),
-                notification: Some(Note { id: 9, app: "Claude Code".into(), text: "✅ cargo test finished in 2m05s — all 25 passed".into(), count: 2 }),
-                workspaces: vec!["1".into(), "2".into()],
-                ..Snapshot::default()
-            },
-            false,
-        ),
+        ("banner", Lang::Ko, notes_snap(), false),
+        ("list", Lang::Ko, notes_snap(), true),
     ];
     for (name, lang, snapshot, hover) in shots {
         let mut island = Island::new(Config::default(), lang, Fonts::new(&r, &b), scale);
+        // the first snapshot is what was there at start; the banner shows what comes after
+        let old = Snapshot { notes: snapshot.notes.iter().skip(2).cloned().collect(), ..snapshot.clone() };
+        island.event(AppEvent::SnapshotUpdated { snapshot: old, now_ms: 0 });
         island.event(AppEvent::SnapshotUpdated { snapshot, now_ms: 1 });
         if hover {
             island.event(AppEvent::HoverChanged(true));

@@ -17,7 +17,8 @@ pub struct Snapshot {
     /// The focused window's title.
     pub title: String,
     pub media: Option<Media>,
-    pub notification: Option<Note>,
+    /// The notifications the system keeps (Windows' notification center, mako's list), newest first.
+    pub notes: Vec<Note>,
     /// Workspace names (niri workspaces, Windows virtual desktops), at least one.
     pub workspaces: Vec<String>,
     pub active_workspace: usize,
@@ -30,22 +31,16 @@ pub struct Media {
     pub playing: bool,
 }
 
-/// The newest notification, and how many are waiting.
+/// One notification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Note {
     /// Platform id: a Windows notification id, a mako id.
     pub id: u64,
     pub app: String,
-    pub text: String,
-    pub count: usize,
-}
-
-impl Note {
-    /// Identifies what is shown: a new notification or a changed count opens the island again.
-    #[must_use]
-    pub fn sig(&self) -> String {
-        format!("{}:{}:{}", self.count, self.id, self.text)
-    }
+    pub title: String,
+    pub body: String,
+    /// When it came, in Unix seconds; 0 when the system does not say.
+    pub at: i64,
 }
 
 impl Media {

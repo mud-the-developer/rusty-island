@@ -1,13 +1,10 @@
 //! What the island shows, read from Windows every half second (notifications when a toast pops up, see `toasts`) in a worker thread: the front app, the media session,
-//! notifications that came since start, and the virtual desktops. Plus the actions that change them.
+//! the notifications Windows keeps, and the virtual desktops. Plus the actions that change them.
 //!
 //! The notification and media calls follow WinRust's topbar (`notif.rs`, `quick.rs`; MIT / Apache-2.0).
 
 use island_core::{Media, Note, Snapshot};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Mutex,
-};
+use std::collections::HashMap;
 use windows::{
     Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
@@ -52,29 +49,27 @@ pub struct Reader {
     own: HWND,
     names: HashMap<String, String>,
     last_app: (String, String),
-    /// Notification ids that were there at start, or that the island has shown: not news.
-    old: Option<HashSet<u32>>,
-    /// Text of toasts read before, by id: reading one costs several ms, listing them all costs about as much as one.
-    parsed: HashMap<u32, (String, String)>,
+    /// Toasts read before, by id: reading one costs several ms, listing them all costs about as much as one.
+    parsed: HashMap<u32, Note>,
     looks: u32,
-    last_note: Option<Note>,
+    last_notes: Vec<Note>,
     /// Look once more after a poke.
     recheck: bool,
 }
 
-/// Notifications the island showed and Windows keeps (`dismiss_shown` off): not shown again.
-static SHOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The newest notifications the island lists; older ones stay in Windows' own notification center.
+const KEEP: usize = 30;
 
 impl Reader {
     #[must_use]
     pub fn new(own: HWND) -> Self {
-        Self { own, names: HashMap::new(), last_app: Default::default(), old: None, parsed: HashMap::new(), looks: 0, last_note: None, recheck: false }
+        Self { own, names: HashMap::new(), last_app: Default::default(), parsed: HashMap::new(), looks: 0, last_notes: Vec::new(), recheck: false }
     }
 
     pub fn read(&mut self) -> Snapshot {
         let (app, title) = self.front();
         let (workspaces, active_workspace) = desktops();
-        Snapshot { app, title, media: media(), notification: self.notification(), workspaces, active_workspace }
+        Snapshot { app, title, media: media(), notes: self.notes(), workspaces, active_workspace }
     }
 
     /// The front window's app and title. Shell surfaces (the taskbar, WinRust's bars, this island) keep the last one.
@@ -106,33 +101,35 @@ impl Reader {
         self.last_app.clone()
     }
 
-    /// The newest notification that came since start and is not shown yet, with how many such are waiting.
-    /// Asks Windows when a toast may have come (see `toasts`), once more a look later in case the list lags the
-    /// popup, and every 15 s for toasts that never pop up. Listing them is the costliest thing here.
-    fn notification(&mut self) -> Option<Note> {
+    /// Windows' notifications, newest first. Asks Windows when a toast may have come (see `toasts`), once more a look
+    /// later in case the list lags the popup, and every 15 s for toasts that never pop up. Listing them is the
+    /// costliest thing here.
+    fn notes(&mut self) -> Vec<Note> {
         self.looks = self.looks.wrapping_add(1);
         let poked = super::toasts::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed);
         if poked || self.recheck || self.looks % 30 == 1 {
             self.recheck = poked;
-            self.last_note = self.read_notification();
+            if let Some(list) = self.read_notes() {
+                self.last_notes = list;
+            }
         }
-        self.last_note.clone()
+        self.last_notes.clone()
     }
 
-    fn read_notification(&mut self) -> Option<Note> {
+    fn read_notes(&mut self) -> Option<Vec<Note>> {
         let list = toasts()?;
-        let shown = SHOWN.lock().unwrap().clone();
-        let old = self.old.get_or_insert_with(|| list.iter().map(|n| n.0).collect());
-        old.extend(shown);
-        let new: Vec<_> = list.iter().filter(|n| !old.contains(&n.0)).collect();
-        self.parsed.retain(|id, _| new.iter().any(|n| n.0 == *id));
-        let (id, toast) = new.first()?;
-        if !self.parsed.contains_key(id) {
-            let read = note(toast).ok()?;
-            self.parsed.insert(*id, read);
-        }
-        let (app, text) = self.parsed[id].clone();
-        Some(Note { id: u64::from(*id), app, text, count: new.len() })
+        let list = &list[..list.len().min(KEEP)];
+        self.parsed.retain(|id, _| list.iter().any(|n| n.0 == *id));
+        Some(
+            list.iter()
+                .filter_map(|(id, toast)| {
+                    if !self.parsed.contains_key(id) {
+                        self.parsed.insert(*id, note(*id, toast).ok()?);
+                    }
+                    self.parsed.get(id).cloned()
+                })
+                .collect(),
+        )
     }
 }
 
@@ -201,11 +198,17 @@ pub fn media_toggle() {
     }
 }
 
-fn note(n: &UserNotification) -> windows::core::Result<(String, String)> {
+fn note(id: u32, n: &UserNotification) -> windows::core::Result<Note> {
     let texts = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?;
-    let parts: Vec<String> = texts.into_iter().filter_map(|t| t.Text().ok().map(|s| s.to_string())).collect();
+    let parts: Vec<String> = texts.into_iter().filter_map(|t| t.Text().ok().map(|s| s.to_string())).filter(|s| !s.trim().is_empty()).collect();
     let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default();
-    Ok((app, island_core::text::one_line(&parts)))
+    // 100 ns ticks since 1601
+    let at = n.CreationTime().map_or(0, |t| t.UniversalTime / 10_000_000 - 11_644_473_600);
+    let (title, body) = match parts.split_first() {
+        Some((t, rest)) => (island_core::text::one_line(&[t]), island_core::text::one_line(rest)),
+        None => (String::new(), String::new()),
+    };
+    Ok(Note { id: u64::from(id), app, title, body, at })
 }
 
 /// Windows' toasts with their ids, newest first, not read yet. None when the user has not allowed notification access.
@@ -220,13 +223,22 @@ fn toasts() -> Option<Vec<(u32, UserNotification)>> {
     Some(v)
 }
 
-/// The island has shown `id`: remove it from Windows (`remove`), or only stop reporting it.
-pub fn shown(id: u64, remove: bool) {
+/// Removes notification `id` from Windows, and has the list read again.
+pub fn dismiss(id: u64) {
     let Ok(id) = u32::try_from(id) else { return };
-    SHOWN.lock().unwrap().push(id);
-    if remove && let Ok(l) = UserNotificationListener::Current() {
+    if let Ok(l) = UserNotificationListener::Current() {
         let _ = l.RemoveNotification(id);
     }
+    super::toasts::poke();
+}
+
+/// Brings up the app that sent notification `id`, as clicking it in the notification center would (without the
+/// toast's own action, which only its app can run).
+pub fn open_app(id: u64) {
+    let Some(aumid) = toasts().and_then(|l| l.into_iter().find(|n| u64::from(n.0) == id)).and_then(|(_, n)| n.AppInfo().ok()?.AppUserModelId().ok()) else {
+        return;
+    };
+    let _ = std::process::Command::new("explorer.exe").arg(format!("shell:AppsFolder\\{aumid}")).spawn();
 }
 
 const DESKTOPS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";

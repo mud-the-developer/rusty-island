@@ -1,11 +1,12 @@
 //! The island: a black pill that grows from a compact strip (workspace dots, app, a status dot) into an open card
-//! (app chip, title, the media or notification line, workspace pills, play state). The size comes from the caller's
-//! springs; the content cross-fades with it.
+//! (app chip, title, the media line, workspace pills, play state), or into a column of notification cards: the banner
+//! of new ones, or the whole list while hovered. The size comes from the caller's springs; the content cross-fades.
 
 use crate::{Fonts, Rgba, Weight};
 use island_core::{
+    Note,
     i18n::{Key, Lang, t},
-    island::{AppState, Feedback, compact_pills},
+    island::{AppState, Feedback, Listing, compact_pills},
 };
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -33,7 +34,7 @@ impl Accent {
     pub fn of(s: &AppState) -> Self {
         if s.feedback.is_some() {
             Self::Feedback
-        } else if s.note.is_some() {
+        } else if !s.fresh.is_empty() || s.unread > 0 {
             Self::Note
         } else {
             match &s.media {
@@ -69,6 +70,64 @@ pub struct IslandView<'a> {
     pub scale: f32,
     /// The open card's text size at 100 %.
     pub font_px: f32,
+    /// Unix seconds, for "3 min ago".
+    pub now: i64,
+    /// The pointer on the surface, for the card under it.
+    pub pointer: Option<(f32, f32)>,
+}
+
+/// A rectangle: x, y, w, h.
+pub type Rect = (f32, f32, f32, f32);
+
+/// Where things landed in a frame: the pill, and what can be clicked on it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Drawn {
+    pub rect: Rect,
+    /// Notification cards and their close buttons, by id.
+    pub cards: Vec<(Rect, u64)>,
+    pub closes: Vec<(Rect, u64)>,
+    /// "Clear all".
+    pub clear: Option<Rect>,
+    /// The cards' column, where the wheel scrolls the list.
+    pub list: Option<Rect>,
+}
+
+impl Drawn {
+    #[must_use]
+    pub fn card_at(&self, x: f32, y: f32) -> Option<u64> {
+        self.cards.iter().find(|(r, _)| inside(*r, x, y)).map(|c| c.1)
+    }
+}
+
+#[must_use]
+pub fn inside((rx, ry, rw, rh): Rect, x: f32, y: f32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+// The open layout at 100 %: the chip row, the media line of the list, cards, the list's footer.
+const HEAD: f32 = 42.0;
+const MEDIA_ROW: f32 = 30.0;
+const CARD: f32 = 60.0;
+const CARD_SHORT: f32 = 46.0;
+const GAP: f32 = 6.0;
+const INSET: f32 = 12.0;
+const MORE_ROW: f32 = 24.0;
+const FOOT: f32 = 36.0;
+const BOTTOM: f32 = 12.0;
+
+fn card_h(n: &Note) -> f32 {
+    if n.body.trim().is_empty() { CARD_SHORT } else { CARD }
+}
+
+/// The open pill's height at 100 % for this state: `rows` (the plain card) when no notifications are on show.
+#[must_use]
+pub fn open_height(st: &AppState, rows: f32) -> f32 {
+    let cards = |notes: &[Note]| notes.iter().map(card_h).sum::<f32>() + GAP * notes.len().saturating_sub(1) as f32;
+    match st.listing() {
+        Listing::None => rows,
+        Listing::Banner { notes, more } => HEAD + cards(notes) + if more > 0 { MORE_ROW } else { 0.0 } + BOTTOM,
+        Listing::Center { notes, .. } => HEAD + if st.media.is_some() { MEDIA_ROW } else { 0.0 } + cards(notes) + FOOT,
+    }
 }
 
 /// How far the notch's concave shoulders reach out on each side, at 100 %.
@@ -76,8 +135,8 @@ pub const SHOULDER: f32 = 9.0;
 
 /// Draws the notch centred at the top of `pm` (cleared first): flush with the top edge, round at the bottom, with
 /// concave shoulders that curve into the edge, so it reads as cut out of the screen over any menu bar colour.
-/// Returns its body's rectangle (x, y, w, h), shoulders not included.
-pub fn draw_island(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView) -> (f32, f32, f32, f32) {
+/// Returns its body's rectangle (shoulders not included) and what can be clicked.
+pub fn draw_island(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView) -> Drawn {
     pm.fill(tiny_skia::Color::TRANSPARENT);
     let (w, h) = (v.w.max(1.0), v.h.max(1.0));
     let x = ((pm.width() as f32 - w) / 2.0).round();
@@ -101,10 +160,14 @@ pub fn draw_island(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView) -> (f32, 
     if compact_a > 0.0 {
         compact(pm, fonts, v, (x, y, w, h), compact_a);
     }
+    let mut drawn = Drawn { rect: (x, y, w, h), ..Drawn::default() };
     if open_a > 0.0 {
-        card(pm, fonts, v, (x, y, w, h), open_a);
+        match v.state.listing() {
+            Listing::None => card(pm, fonts, v, (x, y, w, h), open_a),
+            listing => notes(pm, fonts, v, (x, y, w, h), open_a, listing, &mut drawn),
+        }
     }
-    (x, y, w, h)
+    drawn
 }
 
 fn compact(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f32, f32, f32, f32), a: f32) {
@@ -149,42 +212,17 @@ fn card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f32, 
     let px = v.font_px * s;
     let accent = Accent::of(st);
 
-    // row 1: the chip (feedback, notification app, or the front app) and the workspace pills on the right
-    let chip = match (st.feedback, &st.note) {
-        (Some(Feedback::MediaToggle), _) => t(v.lang, Key::MediaToggle).to_string(),
-        (Some(Feedback::ControlCenter), _) => t(v.lang, Key::ControlCenter).to_string(),
-        (Some(Feedback::Workspace), _) => format!("{} {}", t(v.lang, Key::Workspace), st.workspaces.get(st.active_workspace).map_or("", String::as_str)),
-        (None, Some(n)) => {
-            if n.app.is_empty() {
-                t(v.lang, Key::Notification).to_string()
-            } else {
-                n.app.clone()
-            }
-        }
-        (None, None) if st.app.is_empty() => t(v.lang, Key::Desktop).to_string(),
-        (None, None) => st.app.clone(),
-    };
-    let r1 = y + 24.0 * s;
-    let pills_w = pills(pm, st, right, r1, s, a, false);
-    let chip_px = px * 0.85;
-    let chip_room = right - pills_w - 10.0 * s - left;
-    let chip = fonts.fit(&chip, chip_px, Weight::Bold, (chip_room - 16.0 * s).max(0.0));
-    let cw = fonts.measure(&chip, chip_px, Weight::Bold) + 16.0 * s;
-    let chip_c = accent.color().unwrap_or(FAINT);
-    if let Some(p) = rrect(left, r1 - 10.0 * s, cw, 20.0 * s, 10.0 * s) {
-        fill(pm, &p, chip_c.with_alpha(a * 0.28));
-    }
-    fonts.draw(pm, &chip, left + 8.0 * s, baseline(r1, chip_px), chip_px, Weight::Bold, TEXT.with_alpha(a));
+    // row 1: the chip (feedback or the front app) and the workspace pills on the right
+    chip_row(pm, fonts, v, left, right, y + 24.0 * s, &chip_text(v), accent, a);
 
     // row 2 and 3: what the island is about, then a detail line
-    let (main, detail) = match (&st.note, &st.media) {
-        (Some(n), _) => (n.text.clone(), if n.count > 1 { format!("+{}", n.count - 1) } else { String::new() }),
+    let (main, detail) = match &st.media {
         // the song on top, then who sings it (or the player's title when the track names no artist)
-        (None, Some(m)) if m.title.trim().is_empty() => (m.artist.clone(), st.title.clone()),
-        (None, Some(m)) => (m.title.clone(), if m.artist.trim().is_empty() { st.title.clone() } else { m.artist.clone() }),
-        (None, None) => (st.title.clone(), t(v.lang, Key::Nothing).to_string()),
+        Some(m) if m.title.trim().is_empty() => (m.artist.clone(), st.title.clone()),
+        Some(m) => (m.title.clone(), if m.artist.trim().is_empty() { st.title.clone() } else { m.artist.clone() }),
+        None => (st.title.clone(), t(v.lang, Key::Nothing).to_string()),
     };
-    let media = st.note.is_none() && st.media.is_some();
+    let media = st.media.is_some();
     let text_right = if media { right - 30.0 * s } else { right };
     let r2 = y + h * 0.56;
     let main = fonts.fit(island_core::text::one_line(&[main.as_str()]).as_str(), px * 1.1, Weight::Bold, text_right - left);
@@ -202,6 +240,170 @@ fn card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f32, 
             fill(pm, &p, TEXT.with_alpha(a));
         }
     }
+}
+
+fn chip_text(v: &IslandView) -> String {
+    let st = v.state;
+    match st.feedback {
+        Some(Feedback::MediaToggle) => t(v.lang, Key::MediaToggle).to_string(),
+        Some(Feedback::ControlCenter) => t(v.lang, Key::ControlCenter).to_string(),
+        Some(Feedback::Workspace) => format!("{} {}", t(v.lang, Key::Workspace), st.workspaces.get(st.active_workspace).map_or("", String::as_str)),
+        None if st.app.is_empty() => t(v.lang, Key::Desktop).to_string(),
+        None => st.app.clone(),
+    }
+}
+
+/// The chip on the left of the top row, the workspace pills on its right.
+#[allow(clippy::too_many_arguments)]
+fn chip_row(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, left: f32, right: f32, cy: f32, text: &str, accent: Accent, a: f32) {
+    let s = v.scale;
+    let px = v.font_px * s * 0.85;
+    let pills_w = pills(pm, v.state, right, cy, s, a, false);
+    let room = right - pills_w - 10.0 * s - left;
+    let chip = fonts.fit(text, px, Weight::Bold, (room - 16.0 * s).max(0.0));
+    let cw = fonts.measure(&chip, px, Weight::Bold) + 16.0 * s;
+    if let Some(p) = rrect(left, cy - 10.0 * s, cw, 20.0 * s, 10.0 * s) {
+        fill(pm, &p, accent.color().unwrap_or(FAINT).with_alpha(a * 0.28));
+    }
+    fonts.draw(pm, &chip, left + 8.0 * s, baseline(cy, px), px, Weight::Bold, TEXT.with_alpha(a));
+}
+
+/// The open island as a column of notification cards: the banner, or the list with its footer.
+fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect, a: f32, listing: Listing, drawn: &mut Drawn) {
+    let st = v.state;
+    let s = v.scale;
+    let px = v.font_px * s;
+    let ko = v.lang == Lang::Ko;
+    let (left, right) = (x + INSET * s, x + w - INSET * s);
+    let fits = |bottom: f32| bottom <= y + h + 0.5; // the pill is still growing: only what is inside it
+    let (list, banner) = match listing {
+        Listing::Banner { notes, .. } => (notes, true),
+        Listing::Center { notes, .. } => (notes, false),
+        Listing::None => return,
+    };
+    let (chip, accent) = if banner {
+        let n = st.fresh.len();
+        let label = t(v.lang, Key::Notification);
+        (if n > 1 { format!("{label} {n}") } else { label.to_string() }, Accent::Note)
+    } else {
+        (chip_text(v), Accent::of(st))
+    };
+    chip_row(pm, fonts, v, x + 20.0 * s, x + w - 20.0 * s, y + 22.0 * s, &chip, accent, a);
+    let mut cy = y + HEAD * s;
+
+    // the song, on one line above the list
+    if !banner && let Some(m) = &st.media {
+        if fits(cy + MEDIA_ROW * s) {
+            let mid = cy + MEDIA_ROW * s / 2.0 - 3.0 * s;
+            let icon = if m.playing { pause_icon(left + 10.0 * s, mid, 5.5 * s) } else { play_icon(left + 10.0 * s, mid, 5.5 * s) };
+            if let Some(p) = icon {
+                fill(pm, &p, GREEN.with_alpha(a));
+            }
+            let line = fonts.fit(&m.line(), px * 0.92, Weight::Regular, right - left - 30.0 * s);
+            fonts.draw(pm, &line, left + 24.0 * s, baseline(mid, px * 0.92), px * 0.92, Weight::Regular, DIM.with_alpha(a));
+        }
+        cy += MEDIA_ROW * s;
+    }
+
+    let top = cy;
+    for n in list {
+        let ch = card_h(n) * s;
+        if fits(cy + ch) {
+            note_card(pm, fonts, v, n, (left, cy, right - left, ch), a, drawn);
+        }
+        cy += ch + GAP * s;
+    }
+    cy -= GAP * s;
+    drawn.list = Some((left, top, right - left, cy - top));
+
+    match listing {
+        Listing::Banner { more, .. } if more > 0 && fits(cy + MORE_ROW * s) => {
+            let text = if ko { format!("+{more}개 더") } else { format!("+{more} more") };
+            let tw = fonts.measure(&text, px * 0.85, Weight::Bold);
+            fonts.draw(pm, &text, x + (w - tw) / 2.0, baseline(cy + MORE_ROW * s / 2.0 + 2.0 * s, px * 0.85), px * 0.85, Weight::Bold, DIM.with_alpha(a));
+        }
+        Listing::Center { above, below, total, .. } if fits(cy + FOOT * s - 6.0 * s) => {
+            let mid = cy + FOOT * s / 2.0;
+            let count = if ko { format!("알림 {total}개") } else { format!("{total} notifications") };
+            let scrolled = match (above, below) {
+                (0, 0) => String::new(),
+                (_, 0) => {
+                    if ko {
+                        format!(" · 위로 {above}개")
+                    } else {
+                        format!(" · {above} above")
+                    }
+                }
+                (_, b) => {
+                    if ko {
+                        format!(" · 아래로 {b}개 더")
+                    } else {
+                        format!(" · {b} more below")
+                    }
+                }
+            };
+            fonts.draw(pm, &format!("{count}{scrolled}"), left + 4.0 * s, baseline(mid, px * 0.85), px * 0.85, Weight::Regular, DIM.with_alpha(a));
+            let label = if ko { "모두 지우기" } else { "Clear all" };
+            let lw = fonts.measure(label, px * 0.85, Weight::Bold) + 20.0 * s;
+            let r = (right - lw, mid - 11.0 * s, lw, 22.0 * s);
+            let hot = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
+            if let Some(p) = rrect(r.0, r.1, r.2, r.3, 11.0 * s) {
+                fill(pm, &p, TEXT.with_alpha(a * if hot { 0.22 } else { 0.12 }));
+            }
+            fonts.draw(pm, label, r.0 + 10.0 * s, baseline(mid, px * 0.85), px * 0.85, Weight::Bold, TEXT.with_alpha(a));
+            drawn.clear = Some(r);
+        }
+        _ => {}
+    }
+}
+
+/// One notification: the app and its age on top, the title, then the body; a close button while the pointer is on it.
+fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, r: Rect, a: f32, drawn: &mut Drawn) {
+    let s = v.scale;
+    let px = v.font_px * s;
+    let (x, y, w, h) = r;
+    let hot = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
+    if let Some(p) = rrect(x, y, w, h, 14.0 * s) {
+        fill(pm, &p, TEXT.with_alpha(a * if hot { 0.15 } else { 0.09 }));
+    }
+    let (l, rt) = (x + 12.0 * s, x + w - 12.0 * s);
+    let small = px * 0.82;
+    let line1 = y + 15.0 * s;
+    // the close button takes the age's place under the pointer
+    let close = (rt - 20.0 * s, line1 - 10.0 * s, 20.0 * s, 20.0 * s);
+    let age_w = if hot {
+        let (cx, cy, k) = (close.0 + 10.0 * s, close.1 + 10.0 * s, 3.6 * s);
+        let on = v.pointer.is_some_and(|(px_, py_)| inside(close, px_, py_));
+        if let Some(p) = PathBuilder::from_circle(cx, cy, 9.0 * s) {
+            fill(pm, &p, TEXT.with_alpha(a * if on { 0.35 } else { 0.18 }));
+        }
+        let mut b = PathBuilder::new();
+        b.move_to(cx - k, cy - k);
+        b.line_to(cx + k, cy + k);
+        b.move_to(cx + k, cy - k);
+        b.line_to(cx - k, cy + k);
+        if let Some(p) = b.finish() {
+            stroke(pm, &p, TEXT.with_alpha(a), 1.4 * s);
+        }
+        drawn.closes.push((close, n.id));
+        20.0 * s
+    } else {
+        let age = if n.at > 0 { crate::dashboard::ago(v.now, Some(n.at), v.lang) } else { String::new() };
+        let aw = fonts.measure(&age, small, Weight::Regular);
+        fonts.draw(pm, &age, rt - aw, baseline(line1, small), small, Weight::Regular, DIM.with_alpha(a * 0.8));
+        aw
+    };
+    let app = if n.app.trim().is_empty() { t(v.lang, Key::Notification) } else { n.app.as_str() };
+    let app = fonts.fit(app, small, Weight::Bold, (rt - l - age_w - 10.0 * s).max(0.0));
+    fonts.draw(pm, &app, l, baseline(line1, small), small, Weight::Bold, DIM.with_alpha(a));
+    let title = if n.title.trim().is_empty() { n.body.as_str() } else { n.title.as_str() };
+    let title = fonts.fit(&island_core::text::one_line(&[title]), px, Weight::Bold, rt - l);
+    fonts.draw(pm, &title, l, baseline(y + 33.0 * s, px), px, Weight::Bold, TEXT.with_alpha(a));
+    if !n.body.trim().is_empty() && !n.title.trim().is_empty() {
+        let body = fonts.fit(&island_core::text::one_line(&[n.body.as_str()]), px * 0.92, Weight::Regular, rt - l);
+        fonts.draw(pm, &body, l, baseline(y + 49.0 * s, px * 0.92), px * 0.92, Weight::Regular, DIM.with_alpha(a));
+    }
+    drawn.cards.push((r, n.id));
 }
 
 /// The workspace pills, right-aligned at `right`; returns their width. `measure_only` draws nothing.
@@ -301,10 +503,25 @@ pub(crate) fn stroke(pm: &mut Pixmap, p: &Path, c: Rgba, width: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use island_core::{Media, Note};
+    use island_core::Media;
 
     fn view(state: &AppState, h: f32) -> IslandView<'_> {
-        IslandView { state, lang: Lang::En, w: 200.0 + (h - 28.0) * 4.0, h, compact_h: 28.0, open_h: 88.0, scale: 1.0, font_px: 13.0 }
+        IslandView {
+            state,
+            lang: Lang::En,
+            w: 200.0 + (h - 28.0) * 4.0,
+            h,
+            compact_h: 28.0,
+            open_h: 88.0,
+            scale: 1.0,
+            font_px: 13.0,
+            now: 1_000,
+            pointer: None,
+        }
+    }
+
+    fn note(id: u64, body: &str) -> Note {
+        Note { id, app: "Build".into(), title: "done".into(), body: body.into(), at: 900 }
     }
 
     #[test]
@@ -312,7 +529,7 @@ mod tests {
         let mut pm = Pixmap::new(480, 100).unwrap();
         let mut fonts = Fonts::new(&[], &[]);
         let st = AppState::default();
-        let (x, _, w, h) = draw_island(&mut pm, &mut fonts, &view(&st, 28.0));
+        let (x, _, w, h) = draw_island(&mut pm, &mut fonts, &view(&st, 28.0)).rect;
         assert_eq!((x, w, h), (140.0, 200.0, 28.0));
         let px = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
         assert!(px(141, 0) > 240, "flat top: the corner touches the edge");
@@ -330,9 +547,45 @@ mod tests {
         let mut fonts = Fonts::new(&[], &[]);
         let mut st = AppState { media: Some(Media { title: "Song".into(), artist: "Band".into(), playing: true }), ..AppState::default() };
         draw_island(&mut pm, &mut fonts, &view(&st, 88.0));
-        st.note = Some(Note { id: 1, app: "Build".into(), text: "done".into(), count: 2 });
+        st.unread = 1;
         st.feedback = Some(Feedback::Workspace);
         draw_island(&mut pm, &mut fonts, &view(&st, 88.0));
         assert_eq!(Accent::of(&st), Accent::Feedback);
+        st.feedback = None;
+        assert_eq!(Accent::of(&st), Accent::Note, "unread keeps the dot");
+    }
+
+    #[test]
+    fn the_list_grows_with_its_cards_and_reports_where_they_are() {
+        let mut st = AppState { hovered: true, notes: vec![note(1, "all 25 passed"), note(2, ""), note(3, "x")], ..AppState::default() };
+        let h = open_height(&st, 88.0);
+        assert_eq!(h, HEAD + CARD + CARD_SHORT + CARD + 2.0 * GAP + FOOT);
+        st.media = Some(Media { title: "Song".into(), artist: String::new(), playing: false });
+        assert_eq!(open_height(&st, 88.0), h + MEDIA_ROW);
+        let h = open_height(&st, 88.0);
+        let mut pm = Pixmap::new(480, h as u32 + 4).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        let mut v = view(&st, h);
+        v.w = 460.0;
+        let d = draw_island(&mut pm, &mut fonts, &v);
+        assert_eq!(d.cards.iter().map(|c| c.1).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(d.clear.is_some() && d.closes.is_empty());
+        // the pointer on the second card brings out its close button
+        let (r, _) = d.cards[1];
+        v.pointer = Some((r.0 + 20.0, r.1 + 20.0));
+        let d = draw_island(&mut pm, &mut fonts, &v);
+        assert_eq!(d.closes.iter().map(|c| c.1).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(d.card_at(r.0 + 20.0, r.1 + 20.0), Some(2));
+    }
+
+    #[test]
+    fn a_growing_pill_only_shows_the_cards_inside_it() {
+        let st = AppState { hovered: true, notes: (1..=4).map(|i| note(i, "b")).collect(), ..AppState::default() };
+        let mut pm = Pixmap::new(480, 400).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        let mut v = view(&st, 130.0);
+        v.w = 460.0;
+        let d = draw_island(&mut pm, &mut fonts, &v);
+        assert_eq!(d.cards.len(), 1);
     }
 }

@@ -25,7 +25,7 @@ use windows_sys::Win32::{
         Dwm::DwmFlush,
         Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-            GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC, SelectObject,
+            GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC, ScreenToClient, SelectObject,
         },
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
@@ -327,12 +327,19 @@ impl App {
 
 fn run_effect(fx: Effect, dismiss_shown: bool) {
     match fx {
-        Effect::DismissNotification { id, delay_ms, auto } => {
-            let remove = !auto || dismiss_shown;
+        // shown on the banner: Windows keeps it in its notification center (and so does the list) unless configured
+        Effect::DismissNotification { auto: true, .. } if !dismiss_shown => {}
+        Effect::DismissNotification { id, delay_ms, .. } => {
             std::thread::spawn(move || {
                 desk::com();
                 std::thread::sleep(Duration::from_millis(delay_ms));
-                desk::shown(id, remove);
+                desk::dismiss(id);
+            });
+        }
+        Effect::OpenNotification { id } => {
+            std::thread::spawn(move || {
+                desk::com();
+                desk::open_app(id);
             });
         }
         Effect::MediaToggle => {
@@ -381,6 +388,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEMOVE => with(|a| {
             let on = a.island.hit(lo(lp), hi(lp));
+            if a.island.set_pointer(Some((lo(lp), hi(lp)))) {
+                animate(); // a card lit up or went dark
+            }
             if on && !a.hovered {
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 unsafe { TrackMouseEvent(&mut t) };
@@ -391,6 +401,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }),
         WM_MOUSELEAVE => with(|a| {
+            a.island.set_pointer(None);
             if a.hovered {
                 a.hovered = false;
                 a.event(AppEvent::HoverChanged(false));
@@ -398,7 +409,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }),
         WM_LBUTTONUP => with(|a| {
             let now_ms = a.now();
-            a.event(AppEvent::PrimaryClick { now_ms });
+            let e = a.island.click(lo(lp), hi(lp), now_ms);
+            a.event(e);
         }),
         WM_RBUTTONUP => with(|a| {
             let now_ms = a.now();
@@ -407,7 +419,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEWHEEL => with(|a| {
             let now_ms = a.now();
             let up = (wp >> 16) as u16 as i16 > 0;
-            a.event(if up { AppEvent::ScrollUp { now_ms } } else { AppEvent::ScrollDown { now_ms } });
+            // the wheel's point is on the screen
+            let mut p = POINT { x: lo(lp) as i32, y: hi(lp) as i32 };
+            unsafe { ScreenToClient(hwnd, &mut p) };
+            let e = a.island.wheel(p.x as f32, p.y as f32, up, now_ms);
+            a.event(e);
         }),
         WM_TIMER if wp == TICK => with(|a| {
             let now_ms = a.now();
@@ -435,8 +451,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if a.demo {
                 let mut s = a.last.clone();
                 let n = a.now() / 1000;
-                s.notification =
-                    Some(island_core::Note { id: n, app: "rusty-island".into(), text: format!("데모 알림 — demo notification {n}"), count: 1 });
+                s.notes.insert(
+                    0,
+                    island_core::Note { id: n, app: "rusty-island".into(), title: format!("데모 알림 {n}"), body: "demo notification".into(), at: 0 },
+                );
                 let now_ms = a.now();
                 a.event(AppEvent::SnapshotUpdated { snapshot: s, now_ms });
             }

@@ -1,6 +1,9 @@
 //! The island's state machine, ported from niri-notch-rs `src/core.rs`: `reduce(state, event) -> (state, effects)`.
 //! Changes from the original: effects name what to do, not which Linux tool does it (the platform picks the tool);
 //! feedback is a kind, not a Korean string (the renderer translates it); the snapshot is the typed [`Snapshot`].
+//!
+//! Notifications work as on a phone: a new one drops down as a banner for a few seconds, the notch keeps an unread
+//! dot, and hovering opens the whole list (the system's notification center), newest first, to open or clear.
 
 use crate::{Media, Note, Snapshot};
 
@@ -25,8 +28,16 @@ pub struct AppState {
     pub app: String,
     pub title: String,
     pub media: Option<Media>,
-    /// The notification on show: kept while the island stays open for it, even after it is gone from the system.
-    pub note: Option<Note>,
+    /// The system's notifications, newest first.
+    pub notes: Vec<Note>,
+    /// The banner: notifications that just came, kept while it is on show even if the system drops them.
+    pub fresh: Vec<Note>,
+    /// How many came since the list was last looked at.
+    pub unread: usize,
+    /// The first notification shown in the open list.
+    pub scroll: usize,
+    /// Whether a snapshot came yet: what is there at start is not news.
+    pub started: bool,
     pub feedback: Option<Feedback>,
     pub auto_open_until_ms: Option<u64>,
     pub workspaces: Vec<String>,
@@ -41,7 +52,11 @@ impl Default for AppState {
             app: String::new(),
             title: String::new(),
             media: None,
-            note: None,
+            notes: Vec::new(),
+            fresh: Vec::new(),
+            unread: 0,
+            scroll: 0,
+            started: false,
             feedback: None,
             auto_open_until_ms: None,
             workspaces: vec!["1".into()],
@@ -50,15 +65,73 @@ impl Default for AppState {
     }
 }
 
+/// What the open island lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listing<'a> {
+    /// No notifications on show: the front app or the media.
+    None,
+    /// The banner of new ones; `more` did not fit.
+    Banner { notes: &'a [Note], more: usize },
+    /// The notification center while hovered: `above` and `below` are scrolled out of view.
+    Center { notes: &'a [Note], above: usize, below: usize, total: usize },
+}
+
+/// Cards the banner shows at most; cards the open list shows at once.
+pub const BANNER_CARDS: usize = 3;
+pub const LIST_CARDS: usize = 4;
+
+impl AppState {
+    #[must_use]
+    pub fn listing(&self) -> Listing<'_> {
+        if self.hovered && !self.notes.is_empty() {
+            let start = self.scroll.min(self.notes.len().saturating_sub(LIST_CARDS));
+            let end = (start + LIST_CARDS).min(self.notes.len());
+            Listing::Center { notes: &self.notes[start..end], above: start, below: self.notes.len() - end, total: self.notes.len() }
+        } else if !self.hovered && !self.fresh.is_empty() && self.feedback.is_none() {
+            let n = self.fresh.len().min(BANNER_CARDS);
+            Listing::Banner { notes: &self.fresh[..n], more: self.fresh.len() - n }
+        } else {
+            Listing::None
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEvent {
     HoverChanged(bool),
-    SnapshotUpdated { snapshot: Snapshot, now_ms: u64 },
-    PrimaryClick { now_ms: u64 },
-    SecondaryClick { now_ms: u64 },
-    ScrollUp { now_ms: u64 },
-    ScrollDown { now_ms: u64 },
-    Tick { now_ms: u64 },
+    SnapshotUpdated {
+        snapshot: Snapshot,
+        now_ms: u64,
+    },
+    PrimaryClick {
+        now_ms: u64,
+    },
+    SecondaryClick {
+        now_ms: u64,
+    },
+    ScrollUp {
+        now_ms: u64,
+    },
+    ScrollDown {
+        now_ms: u64,
+    },
+    Tick {
+        now_ms: u64,
+    },
+    /// A notification card was clicked: open its app and clear it.
+    NoteClicked {
+        id: u64,
+    },
+    /// A card's close button.
+    NoteClosed {
+        id: u64,
+    },
+    /// "Clear all" in the list.
+    ClearNotes,
+    /// The wheel over the list.
+    ScrollNotes {
+        down: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +142,10 @@ pub enum Effect {
         id: u64,
         delay_ms: u64,
         auto: bool,
+    },
+    /// Bring up the app that sent notification `id`.
+    OpenNotification {
+        id: u64,
     },
     MediaToggle,
     OpenControlCenter,
@@ -89,6 +166,15 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
     match event {
         AppEvent::HoverChanged(hovered) => {
             next.hovered = hovered;
+            if hovered {
+                // the list is in view: nothing is unread any more, and the banner has done its job
+                next.unread = 0;
+                next.scroll = 0;
+                next.fresh.clear();
+            } else if next.feedback.is_none() {
+                // the banner was read while hovered: nothing is left to stay open for
+                next.auto_open_until_ms = None;
+            }
             sync_mode(&mut next, 0);
         }
         AppEvent::SnapshotUpdated { snapshot, now_ms } => {
@@ -97,32 +183,31 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             next.media = snapshot.media;
             next.workspaces = if snapshot.workspaces.is_empty() { vec!["1".into()] } else { snapshot.workspaces };
             next.active_workspace = snapshot.active_workspace.min(next.workspaces.len() - 1);
-            let old_sig = state.note.as_ref().map(Note::sig);
-            match snapshot.notification {
-                // a new one (or a changed count): show it for a while, then let the system drop its own card
-                Some(n) if old_sig.as_deref() != Some(&n.sig()) => {
+            let new: Vec<Note> =
+                if state.started { snapshot.notes.iter().filter(|n| !state.notes.iter().any(|o| o.id == n.id)).cloned().collect() } else { Vec::new() };
+            next.notes = snapshot.notes;
+            next.started = true;
+            next.scroll = next.scroll.min(next.notes.len().saturating_sub(LIST_CARDS));
+            if !new.is_empty() {
+                for n in &new {
                     effects.push(Effect::DismissNotification { id: n.id, delay_ms: NOTIFICATION_DISMISS_DELAY_MS, auto: true });
-                    next.note = Some(n);
+                }
+                if !next.hovered {
+                    next.unread += new.len();
+                    // newest on top, then what was already on the banner
+                    next.fresh.retain(|f| !new.iter().any(|n| n.id == f.id));
+                    next.fresh.splice(0..0, new);
                     next.feedback = None;
                     next.auto_open_until_ms = Some(now_ms + NOTIFICATION_OPEN_MS);
                 }
-                Some(_) => {}
-                // gone from the system while it is still on show: keep showing it until the time is up
-                None if is_auto_open(&next, now_ms) && state.note.is_some() => {}
-                None => next.note = None,
             }
             sync_mode(&mut next, now_ms);
         }
         AppEvent::PrimaryClick { now_ms } => {
-            if let Some(n) = &state.note {
-                effects.push(Effect::DismissNotification { id: n.id, delay_ms: 150, auto: false });
-                next.note = None;
-                next.auto_open_until_ms = None;
-            } else {
-                next.feedback = Some(Feedback::MediaToggle);
-                next.auto_open_until_ms = Some(now_ms + MEDIA_FEEDBACK_MS);
-                effects.push(Effect::MediaToggle);
-            }
+            next.feedback = Some(Feedback::MediaToggle);
+            next.fresh.clear();
+            next.auto_open_until_ms = Some(now_ms + MEDIA_FEEDBACK_MS);
+            effects.push(Effect::MediaToggle);
             sync_mode(&mut next, now_ms);
         }
         AppEvent::SecondaryClick { now_ms } => {
@@ -141,12 +226,45 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
         AppEvent::Tick { now_ms } => {
             if !is_auto_open(&next, now_ms) {
                 next.feedback = None;
+                next.fresh.clear();
                 next.auto_open_until_ms = None;
             }
             sync_mode(&mut next, now_ms);
         }
+        AppEvent::NoteClicked { id } => {
+            effects.push(Effect::OpenNotification { id });
+            forget(&mut next, &mut effects, id);
+            // the banner was the reason to be open: let it close
+            if !next.hovered {
+                next.fresh.clear();
+                next.auto_open_until_ms = None;
+            }
+            sync_mode(&mut next, 0);
+        }
+        AppEvent::NoteClosed { id } => {
+            forget(&mut next, &mut effects, id);
+            sync_mode(&mut next, 0);
+        }
+        AppEvent::ClearNotes => {
+            for id in next.notes.iter().map(|n| n.id).collect::<Vec<_>>() {
+                forget(&mut next, &mut effects, id);
+            }
+            sync_mode(&mut next, 0);
+        }
+        AppEvent::ScrollNotes { down } => {
+            let max = next.notes.len().saturating_sub(LIST_CARDS);
+            next.scroll = if down { (next.scroll + 1).min(max) } else { next.scroll.saturating_sub(1) };
+        }
     }
     (next, effects)
+}
+
+/// Drops notification `id` here and from the system.
+fn forget(state: &mut AppState, effects: &mut Vec<Effect>, id: u64) {
+    state.notes.retain(|n| n.id != id);
+    state.fresh.retain(|n| n.id != id);
+    state.scroll = state.scroll.min(state.notes.len().saturating_sub(LIST_CARDS));
+    effects.push(Effect::DismissNotification { id, delay_ms: 0, auto: false });
 }
 
 fn sync_mode(state: &mut AppState, now_ms: u64) {
@@ -172,12 +290,18 @@ pub fn compact_pills(count: usize, active: usize) -> Vec<usize> {
 mod tests {
     use super::*;
 
-    fn note(id: u64, text: &str, count: usize) -> Note {
-        Note { id, app: "Build".into(), text: text.into(), count }
+    fn note(id: u64, title: &str) -> Note {
+        Note { id, app: "Build".into(), title: title.into(), body: String::new(), at: 0 }
     }
 
-    fn snap(n: Option<Note>) -> Snapshot {
-        Snapshot { app: "Firefox".into(), title: "t".into(), notification: n, workspaces: vec!["1".into(), "2".into()], ..Snapshot::default() }
+    fn snap(notes: Vec<Note>) -> Snapshot {
+        Snapshot { app: "Firefox".into(), title: "t".into(), notes, workspaces: vec!["1".into(), "2".into()], ..Snapshot::default() }
+    }
+
+    /// The state after a first snapshot with `old` and a second one with `new` on top.
+    fn arrive(old: Vec<Note>, new: Vec<Note>, now_ms: u64) -> (AppState, Vec<Effect>) {
+        let (a, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(old.clone()), now_ms: 0 });
+        reduce(&a, AppEvent::SnapshotUpdated { snapshot: snap([new, old].concat()), now_ms })
     }
 
     #[test]
@@ -189,48 +313,99 @@ mod tests {
     }
 
     #[test]
-    fn new_notification_opens_and_asks_for_a_delayed_dismiss() {
-        let (next, effects) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(Some(note(42, "Build finished", 3))), now_ms: 10_000 });
-        assert_eq!(next.mode, UiMode::Open);
-        assert_eq!(next.note.as_ref().map(|n| n.text.as_str()), Some("Build finished"));
-        assert_eq!(next.auto_open_until_ms, Some(14_200));
-        assert_eq!(effects, vec![Effect::DismissNotification { id: 42, delay_ms: 650, auto: true }]);
-    }
-
-    #[test]
-    fn the_same_notification_again_changes_nothing() {
-        let s = snap(Some(note(42, "Build finished", 3)));
-        let (a, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: s.clone(), now_ms: 10_000 });
-        let (b, effects) = reduce(&a, AppEvent::SnapshotUpdated { snapshot: s, now_ms: 10_500 });
+    fn what_is_there_at_start_is_listed_but_not_news() {
+        let (s, effects) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(vec![note(1, "a"), note(2, "b")]), now_ms: 0 });
+        assert_eq!(s.notes.len(), 2);
+        assert_eq!((s.unread, s.mode), (0, UiMode::Compact));
         assert!(effects.is_empty());
-        assert_eq!(b.auto_open_until_ms, Some(14_200));
+        assert_eq!(s.listing(), Listing::None);
     }
 
     #[test]
-    fn a_shown_notification_stays_until_its_time_is_up() {
-        let (a, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(Some(note(1, "x", 1))), now_ms: 0 });
-        let (b, _) = reduce(&a, AppEvent::SnapshotUpdated { snapshot: snap(None), now_ms: 1_000 });
-        assert!(b.note.is_some(), "still on show after the system dropped it");
-        let (c, _) = reduce(&b, AppEvent::SnapshotUpdated { snapshot: snap(None), now_ms: 5_000 });
-        assert!(c.note.is_none());
-        assert_eq!(c.mode, UiMode::Compact);
+    fn new_notifications_drop_down_as_a_banner_newest_first() {
+        let (s, effects) = arrive(vec![note(1, "old")], vec![note(3, "c"), note(2, "b")], 10_000);
+        assert_eq!(s.mode, UiMode::Open);
+        assert_eq!(s.unread, 2);
+        assert_eq!(s.auto_open_until_ms, Some(14_200));
+        let Listing::Banner { notes, more } = s.listing() else { panic!("{:?}", s.listing()) };
+        assert_eq!(notes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![3, 2]);
+        assert_eq!(more, 0);
+        assert_eq!(effects.len(), 2, "each may leave the system's list after showing");
     }
 
     #[test]
-    fn left_click_without_notification_toggles_media_and_opens_briefly() {
+    fn the_banner_closes_when_its_time_is_up_and_the_dot_stays() {
+        let (s, _) = arrive(vec![], vec![note(1, "x")], 0);
+        let (s, _) = reduce(&s, AppEvent::Tick { now_ms: 5_000 });
+        assert_eq!(s.mode, UiMode::Compact);
+        assert!(s.fresh.is_empty());
+        assert_eq!(s.unread, 1);
+    }
+
+    #[test]
+    fn leaving_after_reading_the_banner_closes_at_once() {
+        let (s, _) = arrive(vec![], vec![note(1, "x")], 0);
+        let (s, _) = reduce(&s, AppEvent::HoverChanged(true));
+        let (s, _) = reduce(&s, AppEvent::HoverChanged(false));
+        assert_eq!(s.mode, UiMode::Compact);
+    }
+
+    #[test]
+    fn hovering_lists_everything_and_reads_it() {
+        let (s, _) = arrive((1..=3).map(|i| note(i, "o")).collect(), vec![note(9, "new"), note(8, "new")], 0);
+        let (s, _) = reduce(&s, AppEvent::HoverChanged(true));
+        assert_eq!(s.unread, 0);
+        let Listing::Center { notes, above, below, total } = s.listing() else { panic!() };
+        assert_eq!((notes.len(), above, below, total), (LIST_CARDS, 0, 1, 5));
+        assert_eq!(notes[0].id, 9);
+        let (s, _) = reduce(&s, AppEvent::ScrollNotes { down: true });
+        let (s, _) = reduce(&s, AppEvent::ScrollNotes { down: true });
+        let Listing::Center { above, below, .. } = s.listing() else { panic!() };
+        assert_eq!((above, below), (1, 0), "stops at the end");
+    }
+
+    #[test]
+    fn clicking_a_card_opens_its_app_and_clears_it() {
+        let (s, _) = arrive(vec![], vec![note(7, "x")], 0);
+        let (s, effects) = reduce(&s, AppEvent::NoteClicked { id: 7 });
+        assert!(s.notes.is_empty() && s.fresh.is_empty());
+        assert_eq!(s.mode, UiMode::Compact);
+        assert_eq!(effects, vec![Effect::OpenNotification { id: 7 }, Effect::DismissNotification { id: 7, delay_ms: 0, auto: false }]);
+    }
+
+    #[test]
+    fn closing_and_clearing_remove_from_the_system() {
+        let (s, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(vec![note(1, "a"), note(2, "b"), note(3, "c")]), now_ms: 0 });
+        let (s, fx) = reduce(&s, AppEvent::NoteClosed { id: 2 });
+        assert_eq!(s.notes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(fx, vec![Effect::DismissNotification { id: 2, delay_ms: 0, auto: false }]);
+        let (s, fx) = reduce(&s, AppEvent::ClearNotes);
+        assert!(s.notes.is_empty());
+        assert_eq!(fx.len(), 2);
+    }
+
+    #[test]
+    fn a_notification_that_comes_while_hovered_is_read_at_once() {
+        let (s, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(vec![]), now_ms: 0 });
+        let (s, _) = reduce(&s, AppEvent::HoverChanged(true));
+        let (s, _) = reduce(&s, AppEvent::SnapshotUpdated { snapshot: snap(vec![note(1, "x")]), now_ms: 10 });
+        assert_eq!((s.unread, s.fresh.len()), (0, 0));
+        assert!(matches!(s.listing(), Listing::Center { total: 1, .. }));
+    }
+
+    #[test]
+    fn the_banner_shows_three_and_counts_the_rest() {
+        let (s, _) = arrive(vec![], (1..=5).map(|i| note(i, "n")).collect(), 0);
+        assert!(matches!(s.listing(), Listing::Banner { notes, more: 2 } if notes.len() == 3));
+    }
+
+    #[test]
+    fn left_click_off_the_cards_toggles_media_and_opens_briefly() {
         let (next, effects) = reduce(&AppState::default(), AppEvent::PrimaryClick { now_ms: 20_000 });
         assert_eq!(next.mode, UiMode::Open);
         assert_eq!(next.feedback, Some(Feedback::MediaToggle));
         assert_eq!(next.auto_open_until_ms, Some(20_950));
         assert_eq!(effects, vec![Effect::MediaToggle]);
-    }
-
-    #[test]
-    fn left_click_on_a_notification_dismisses_it_for_real() {
-        let (a, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(Some(note(7, "x", 1))), now_ms: 0 });
-        let (b, effects) = reduce(&a, AppEvent::PrimaryClick { now_ms: 100 });
-        assert!(b.note.is_none());
-        assert_eq!(effects, vec![Effect::DismissNotification { id: 7, delay_ms: 150, auto: false }]);
     }
 
     #[test]
