@@ -184,33 +184,63 @@ impl Companion {
         }
     }
 
-    /// The dashboard: the visible agents by project, the busiest and most recent projects first; inside a project,
-    /// agents that need you, then working ones, then the most recently changed.
+    /// The dashboard, as Paseo's own sidebar sorts it: what needs you, what failed, what works, what changed today,
+    /// then the rest. Hidden agents are left out; inside a section the most recently changed come first.
     #[must_use]
-    pub fn groups(&self) -> Vec<Group<'_>> {
-        let mut groups: Vec<Group> = Vec::new();
+    pub fn board(&self, now: i64) -> Vec<Section<'_>> {
+        let mut sections: Vec<Section> = Vec::new();
         for a in self.agents.iter().filter(|a| !a.hidden) {
-            let key = if a.project_key.is_empty() { a.folder.as_str() } else { a.project_key.as_str() };
-            let name = if a.project.is_empty() { a.folder.as_str() } else { a.project.as_str() };
-            match groups.iter_mut().find(|g| g.key == key) {
-                Some(g) => g.agents.push(a),
-                None => groups.push(Group { key, name, agents: vec![a] }),
+            let bucket = Bucket::of(a, now);
+            match sections.iter_mut().find(|s| s.bucket == bucket) {
+                Some(s) => s.agents.push(a),
+                None => sections.push(Section { bucket, agents: vec![a] }),
             }
         }
-        let rank = |a: &Agent| (a.pending.is_empty(), !a.status.busy(), std::cmp::Reverse(a.updated.unwrap_or(0)));
-        for g in &mut groups {
-            g.agents.sort_by_key(|a| rank(a));
+        for s in &mut sections {
+            s.agents.sort_by_key(|a| std::cmp::Reverse(a.updated.unwrap_or(0)));
         }
-        groups.sort_by_key(|g| g.agents.first().map(|a| rank(a)));
-        groups
+        sections.sort_by_key(|s| s.bucket);
+        sections
     }
 }
 
-/// One project on the dashboard.
+/// A dashboard section, most urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Bucket {
+    /// Waits for a permission.
+    NeedsInput,
+    Failed,
+    Running,
+    /// Done or idle, changed in the last day.
+    Recent,
+    /// Older than a day: folded away unless asked for.
+    Older,
+}
+
+impl Bucket {
+    /// How long a finished session stays in [`Bucket::Recent`].
+    pub const RECENT_SECS: i64 = 86_400;
+
+    #[must_use]
+    pub fn of(a: &Agent, now: i64) -> Self {
+        if !a.pending.is_empty() {
+            Self::NeedsInput
+        } else if a.status == crate::paseo::Status::Error {
+            Self::Failed
+        } else if a.status.busy() {
+            Self::Running
+        } else if a.updated.is_some_and(|t| now - t < Self::RECENT_SECS) {
+            Self::Recent
+        } else {
+            Self::Older
+        }
+    }
+}
+
+/// One section of the dashboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Group<'a> {
-    pub key: &'a str,
-    pub name: &'a str,
+pub struct Section<'a> {
+    pub bucket: Bucket,
     pub agents: Vec<&'a Agent>,
 }
 
@@ -287,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dashboard_groups_by_project_and_puts_what_needs_you_first() {
+    fn the_dashboard_puts_what_needs_you_first_and_folds_old_sessions() {
         let mut c = connected();
         let mk = |id: &str, key: &str, status, updated| Agent {
             id: id.into(),
@@ -295,23 +325,41 @@ mod tests {
             status,
             project_key: key.into(),
             project: format!("P{key}"),
-            folder: "f".into(),
             updated: Some(updated),
             ..Agent::default()
         };
         let mut hidden = mk("h", "1", Status::Running, 9);
         hidden.hidden = true;
-        let mut loose = mk("l", "", Status::Idle, 1);
-        loose.project.clear();
-        c.apply(Incoming::Agents(vec![mk("a", "1", Status::Idle, 5), mk("b", "1", Status::Running, 1), mk("c", "2", Status::Idle, 7), hidden, loose]), 0);
+        let day = Bucket::RECENT_SECS;
+        let now = 10 * day;
+        c.apply(
+            Incoming::Agents(vec![
+                mk("old", "1", Status::Closed, now - 3 * day),
+                mk("a", "1", Status::Idle, now - 50),
+                mk("b", "1", Status::Running, now - 10),
+                mk("c", "2", Status::Idle, now - 70),
+                mk("e", "2", Status::Error, now - 5),
+                mk("r", "3", Status::Running, now - 1),
+                hidden,
+            ]),
+            0,
+        );
         c.apply(Incoming::PermissionRequest { agent: "c".into(), permission: perm("p") }, 0);
-        let g = c.groups();
-        let names: Vec<_> = g.iter().map(|g| (g.name, g.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>())).collect();
-        assert_eq!(names, vec![("P2", vec!["c"]), ("P1", vec!["b", "a"]), ("f", vec!["l"])]);
+        let board: Vec<_> = c.board(now).iter().map(|s| (s.bucket, s.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>())).collect();
+        assert_eq!(
+            board,
+            vec![
+                (Bucket::NeedsInput, vec!["c"]),
+                (Bucket::Failed, vec!["e"]),
+                (Bucket::Running, vec!["r", "b"]),
+                (Bucket::Recent, vec!["a"]),
+                (Bucket::Older, vec!["old"]),
+            ]
+        );
         // an update without a project keeps it
         c.apply(Incoming::Upsert(Agent { id: "a".into(), title: "a".into(), status: Status::Running, ..Agent::default() }), 0);
         assert_eq!(c.agents.iter().find(|a| a.id == "a").map(|a| a.project.as_str()), Some("P1"));
-        assert_eq!(c.working(), 2, "the hidden one does not count");
+        assert_eq!(c.working(), 3, "the hidden one does not count");
     }
 
     #[test]

@@ -147,6 +147,8 @@ struct Dash {
     hits: DashHits,
     scroll: f32,
     open: bool,
+    /// The sessions older than a day are unfolded.
+    show_old: bool,
 }
 
 struct Pet {
@@ -229,7 +231,7 @@ pub fn start(config: &Config, lang: Lang) {
     PET.with_borrow_mut(|p| {
         *p = Some(Pet {
             layer,
-            dash: Dash { layer: dash, pm: None, hits: DashHits::default(), scroll: 0.0, open: false },
+            dash: Dash { layer: dash, pm: None, hits: DashHits::default(), scroll: 0.0, open: false, show_old: false },
             state,
             sprites,
             fonts: {
@@ -381,14 +383,23 @@ impl Pet {
         }
         let px = self.sprites.px() as i32;
         let work = work_area(self.body, true);
-        let groups = self.state.groups();
-        let (w, h) = dashboard_size(&groups, self.scale, (work.bottom - work.top - 24).max(200) as u32);
+        let now = unix_now();
+        let sections = self.state.board(now);
+        let (w, h) = dashboard_size(&sections, self.dash.show_old, self.scale, (work.bottom - work.top - 24).max(200) as u32);
         let pm = match self.dash.pm.take() {
             Some(p) if (p.width(), p.height()) == (w, h) => p,
             _ => Pixmap::new(w, h).expect("a panel"),
         };
         let mut pm = pm;
-        let view = DashView { groups: &groups, now: unix_now(), scale: self.scale, lang: self.lang, scroll: self.dash.scroll, connected: self.state.connected };
+        let view = DashView {
+            sections: &sections,
+            show_old: self.dash.show_old,
+            now,
+            scale: self.scale,
+            lang: self.lang,
+            scroll: self.dash.scroll,
+            connected: self.state.connected,
+        };
         self.dash.hits = draw_dashboard(&mut pm, &mut self.fonts, &view);
         self.dash.scroll = self.dash.scroll.clamp(0.0, self.dash.hits.max_scroll);
         let gap = (12.0 * self.scale) as i32;
@@ -407,6 +418,7 @@ impl Pet {
         let hwnd = self.dash.layer.hwnd;
         if open {
             self.dash.scroll = 0.0;
+            self.dash.show_old = false;
             self.redraw_dash();
             unsafe {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -483,8 +495,13 @@ impl Pet {
             self.set_dash(false);
             return;
         }
-        if let Some(id) = self.dash.hits.cards.iter().find(|(r, _)| inside(*r)).map(|(_, id)| id.clone()) {
-            // a card that waits for you: its request goes into the bubble
+        if self.dash.hits.more.is_some_and(inside) {
+            self.dash.show_old = !self.dash.show_old;
+            self.redraw_dash();
+            return;
+        }
+        if let Some(id) = self.dash.hits.rows.iter().find(|(r, _)| inside(*r)).map(|(_, id)| id.clone()) {
+            // a row that waits for you: its request goes into the bubble
             self.state.show_ask_of(&id);
             self.redraw();
         }

@@ -4,6 +4,7 @@
 mod companion;
 mod desk;
 pub mod paseo;
+mod toasts;
 
 use crate::Island;
 use island_core::{
@@ -159,6 +160,7 @@ pub fn run(island: Island, demo: bool) {
         // WinRust's menu bar raises itself when the front window changes: follow it at once, and once more just after
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
     }
+    toasts::watch();
     if demo {
         unsafe { SetTimer(hwnd, DEMO, 2_500, None) };
     }
@@ -347,6 +349,7 @@ fn run_effect(fx: Effect, dismiss_shown: bool) {
 }
 
 unsafe extern "system" fn foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    toasts::poke(); // back from another app or the lock screen: anything new is worth a look
     let w = WND.load(Relaxed);
     unsafe {
         SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -418,6 +421,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 a.present();
             }
             a.raise();
+            static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TICKS.fetch_add(1, Relaxed) % 120 == 119 {
+                toasts::watch(); // once a minute: follows a restarted shell
+            }
         }),
         WM_TIMER if wp == RAISE_SOON => with(|a| {
             unsafe { KillTimer(hwnd, RAISE_SOON) };

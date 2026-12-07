@@ -197,12 +197,15 @@ pub fn unix_secs(t: &str) -> Option<i64> {
 fn agent(a: &Value, project: Option<&Value>) -> Option<Agent> {
     let id = a.get("id")?.as_str()?.to_string();
     let folder = a.get("cwd").and_then(Value::as_str).and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()).unwrap_or_default();
-    let title = [a.get("title").and_then(Value::as_str).unwrap_or_default(), folder, a.get("provider").and_then(Value::as_str).unwrap_or_default()]
-        .into_iter()
-        .map(str::trim)
-        .find(|t| !t.is_empty())
-        .unwrap_or("agent")
-        .to_string();
+    let title = [
+        short_title(a.get("title").and_then(Value::as_str).unwrap_or_default()),
+        folder.into(),
+        a.get("provider").and_then(Value::as_str).unwrap_or_default().into(),
+    ]
+    .into_iter()
+    .map(|t| t.trim().to_string())
+    .find(|t| !t.is_empty())
+    .unwrap_or_else(|| "agent".into());
     let status = Status::of(a.get("status").and_then(Value::as_str).unwrap_or_default());
     let pending = a.get("pendingPermissions").and_then(Value::as_array).map(|p| p.iter().filter_map(permission).collect()).unwrap_or_default();
     let last_error = Some(text_of(a.get("lastError"))).filter(|e| !e.is_empty());
@@ -227,6 +230,48 @@ fn agent(a: &Value, project: Option<&Value>) -> Option<Agent> {
         updated: a.get("updatedAt").and_then(Value::as_str).and_then(unix_secs),
         hidden: archived || flag("internal") || flag("background"),
     })
+}
+
+/// A session's title for a line of text. Paseo titles a session with its first prompt, so this drops what reads as
+/// noise there: leading slash commands (`/skill:name`), Markdown links and code ticks, line breaks and runs of spaces.
+#[must_use]
+pub fn short_title(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    // [text](url) -> text
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        // a link cut off by the title's length ("[text](resea") ends the title at its text
+        match after.find("](").map(|close| (close, after[close + 2..].find(')').map_or(after.len() - 1, |end| close + 2 + end))) {
+            Some((close, end)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[(end + 1).min(after.len())..];
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    let words: Vec<&str> = out.split_whitespace().collect();
+    let start = words.iter().position(|w| !w.starts_with('/') || w.len() < 2).unwrap_or(words.len());
+    let s = words[start..].join(" ").replace('`', "");
+    if s.is_empty() { words.join(" ") } else { s }
+}
+
+/// A model id for a line of text: `anthropic/claude-opus-5-5` -> `opus 5.5`, `openai-codex/gpt-6.2-astra` -> `gpt-6.2-astra`.
+#[must_use]
+pub fn short_model(m: &str) -> String {
+    let m = m.rsplit('/').next().unwrap_or(m);
+    let m = m.strip_prefix("claude-").unwrap_or(m);
+    let parts: Vec<&str> = m.split('-').collect();
+    let digits = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    match parts.as_slice() {
+        [name @ .., major, minor] if !name.is_empty() && digits(major) && digits(minor) => format!("{} {major}.{minor}", name.join("-")),
+        _ => m.to_string(),
+    }
 }
 
 fn permission(r: &Value) -> Option<Permission> {
@@ -275,6 +320,19 @@ pub fn ping() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_and_models_read_cleanly() {
+        assert_eq!(short_title("/skill:pi-omp-workbench  이제 gpt\n구독"), "이제 gpt 구독");
+        assert_eq!(short_title("같은 체크아웃 `~/repo/demo`에서 [설계 README](docs/x.md) 봐줘"), "같은 체크아웃 ~/repo/demo에서 설계 README 봐줘");
+        assert_eq!(short_title("/compact"), "/compact", "a lone command stays");
+        assert_eq!(short_title("a [b c"), "a [b c");
+        assert_eq!(short_title("봐줘 [연구 README](resea"), "봐줘 연구 README");
+        assert_eq!(short_model("anthropic/claude-opus-5-5"), "opus 5.5");
+        assert_eq!(short_model("claude-sonnet-5-5"), "sonnet 5.5");
+        assert_eq!(short_model("openai-codex/gpt-6.2-astra"), "gpt-6.2-astra");
+        assert_eq!(short_model(""), "");
+    }
 
     #[test]
     fn the_hello_carries_the_password_only_when_there_is_one() {

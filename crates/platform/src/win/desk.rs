@@ -1,4 +1,4 @@
-//! What the island shows, read from Windows every half second (notifications every 2 s) in a worker thread: the front app, the media session,
+//! What the island shows, read from Windows every half second (notifications when a toast pops up, see `toasts`) in a worker thread: the front app, the media session,
 //! notifications that came since start, and the virtual desktops. Plus the actions that change them.
 //!
 //! The notification and media calls follow WinRust's topbar (`notif.rs`, `quick.rs`; MIT / Apache-2.0).
@@ -58,6 +58,8 @@ pub struct Reader {
     parsed: HashMap<u32, (String, String)>,
     looks: u32,
     last_note: Option<Note>,
+    /// Look once more after a poke.
+    recheck: bool,
 }
 
 /// Notifications the island showed and Windows keeps (`dismiss_shown` off): not shown again.
@@ -66,7 +68,7 @@ static SHOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 impl Reader {
     #[must_use]
     pub fn new(own: HWND) -> Self {
-        Self { own, names: HashMap::new(), last_app: Default::default(), old: None, parsed: HashMap::new(), looks: 0, last_note: None }
+        Self { own, names: HashMap::new(), last_app: Default::default(), old: None, parsed: HashMap::new(), looks: 0, last_note: None, recheck: false }
     }
 
     pub fn read(&mut self) -> Snapshot {
@@ -105,14 +107,15 @@ impl Reader {
     }
 
     /// The newest notification that came since start and is not shown yet, with how many such are waiting.
-    /// Asks Windows every fourth look (every 2 s): listing the toasts costs ~6 ms of CPU, more than all else here
-    /// together, and Windows offers unpackaged apps no change event for them.
+    /// Asks Windows when a toast may have come (see `toasts`), once more a look later in case the list lags the
+    /// popup, and every 15 s for toasts that never pop up. Listing them is the costliest thing here.
     fn notification(&mut self) -> Option<Note> {
         self.looks = self.looks.wrapping_add(1);
-        if !(self.looks - 1).is_multiple_of(4) {
-            return self.last_note.clone();
+        let poked = super::toasts::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if poked || self.recheck || self.looks % 30 == 1 {
+            self.recheck = poked;
+            self.last_note = self.read_notification();
         }
-        self.last_note = self.read_notification();
         self.last_note.clone()
     }
 

@@ -67,14 +67,31 @@ fn dashboard(out: &str, fonts: &mut Fonts, scale: f32) {
     let mut a5 = mk("5", "Relay pairing probe", Status::Error, "gpt-5.5-codex", "main", 300);
     a5.last_error = Some("Rate limited · retry in 30 s".into());
     let a6 = mk("6", "Docs: companion art", Status::Idle, "haiku-5.5", "main", 90_000);
-    let g = [
-        island_core::companion::Group { key: "a", name: "rusty-island", agents: vec![&ask, &a2, &a3, &a4] },
-        island_core::companion::Group { key: "b", name: "paseo-bridge", agents: vec![&a5] },
-        island_core::companion::Group { key: "c", name: "notes", agents: vec![&a6] },
-    ];
-    let (w, h) = island_draw::dashboard_size(&g, scale, 2000);
+    let sample = vec![&ask, &a2, &a3, &a4, &a5, &a6];
+    // DASH_AGENTS=<a fetch_agents_response frame saved as JSON>: the real list instead of the made-up one
+    let mut state = island_core::companion::Companion::new(3000, 3000);
+    state.set_connected(true, "");
+    let real = std::env::var("DASH_AGENTS").ok().and_then(|f| std::fs::read_to_string(f).ok());
+    let now = match &real {
+        Some(t) => {
+            state.apply(island_core::paseo::parse(t), 0);
+            std::env::var("DASH_NOW").ok().and_then(|n| n.parse().ok()).unwrap_or(now)
+        }
+        None => {
+            state.apply(island_core::paseo::Incoming::Agents(sample.into_iter().cloned().collect()), 0);
+            now
+        }
+    };
+    let sections = state.board(now);
+    let show_old = std::env::var("DASH_OLD").is_ok();
+    let max_h = std::env::var("DASH_MAX_H").ok().and_then(|n| n.parse().ok()).unwrap_or(2000);
+    let (w, h) = island_draw::dashboard_size(&sections, show_old, scale, max_h);
     let mut pm = Pixmap::new(w, h).unwrap();
-    island_draw::draw_dashboard(&mut pm, fonts, &island_draw::DashView { groups: &g, now, scale, lang: Lang::Ko, scroll: 0.0, connected: true });
+    island_draw::draw_dashboard(
+        &mut pm,
+        fonts,
+        &island_draw::DashView { sections: &sections, show_old, now, scale, lang: Lang::Ko, scroll: 0.0, connected: true },
+    );
     let mut bg = Pixmap::new(w + 40, h + 40).unwrap();
     bg.fill(tiny_skia_bg());
     bg.draw_pixmap(20, 20, pm.as_ref(), &Default::default(), Default::default(), None);
