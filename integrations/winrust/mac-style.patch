@@ -3809,10 +3809,10 @@ index 07109775239fd0919581919e548e18c51e1beec5..984f179089e6391d6b3ddaa0b262e071
      }
 diff --git a/plugins/topbar/src/glassfx.rs b/plugins/topbar/src/glassfx.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e77b3ba7e42b7e466bc028b4c9e43b07ce4a5371
+index 0000000000000000000000000000000000000000..7e7474698b496146a96cf89957f4bf7d44deebf2
 --- /dev/null
 +++ b/plugins/topbar/src/glassfx.rs
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,754 @@
 +//! topbar: Optical Glass tiles under the Mac dock's icons, after the glass-design skill's Optical material
 +//! (github.com/mud-the-developer/glass-design, `tools/render_materials.py`): the tile samples the scene behind it
 +//! through a curved edge, veils it lightly, shades its thickness, and catches the light on a rim that changes around the
@@ -3865,6 +3865,8 @@ index 0000000000000000000000000000000000000000..e77b3ba7e42b7e466bc028b4c9e43b07
 +const DISPERSION: f32 = 0.04;
 +/// How far in from the rim the lens starts to bend, as a share of the tile.
 +const LENS_BAND: f32 = 0.17;
++/// How dark the top and bottom of the rim fall.
++const RIM_DARK: f32 = 0.7;
 +/// The icon's side under its tile: big enough that the lip reaches its edges and bends them.
 +pub(crate) const ICON_UNDER: f32 = 0.80;
 +
@@ -4134,7 +4136,7 @@ index 0000000000000000000000000000000000000000..e77b3ba7e42b7e466bc028b4c9e43b07
 +    let fill = scene
 +        .ambient
 +        .at(bcx - lx * 0.76 * w as f32, bcy - ly * 0.76 * h as f32);
-+    let (light_luma, fill_luma) = (luma(light), luma(fill));
++    let light_luma = luma(light);
 +    let limit = short * p.refraction;
 +    let rim_coverage = (2.0 * rim_size).min(1.0);
 +
@@ -4159,7 +4161,7 @@ index 0000000000000000000000000000000000000000..e77b3ba7e42b7e466bc028b4c9e43b07
 +            if mask > 0.0 {
 +                let d = dep.max(0.0);
 +                let (u, v) = ((x - bcx) / (w as f32 / 2.0), (y - bcy) / (h as f32 / 2.0));
-+                let (along, across) = (u * lx + v * ly, v * lx - u * ly);
++                let along = u * lx + v * ly;
 +                let rim = rim_coverage
 +                    * bell(d - (0.28 * rim_size).max(0.48), (0.38 * rim_size).max(0.32));
 +                let soft_edge = bell(d - 0.19 * softness, ((0.35 + rough) * softness).max(0.55));
@@ -4222,8 +4224,11 @@ index 0000000000000000000000000000000000000000..e77b3ba7e42b7e466bc028b4c9e43b07
 +                    d - 3.7 * rim_size,
 +                    (softness * (0.8 + 0.58 * light_luma)).max(0.8),
 +                );
-+                let crest = bell(across + 0.14, 0.36 + 0.50 * rough);
-+                let spill = (0.08 + 0.92 * crest) * favor;
++                // lit as Apple's glass is: the left and right edges catch the light, the top and bottom fall dark
++                // (by the edge's normal, not by one light's direction, so both sides match)
++                let side = (nx * nx).powf(1.4);
++                let cap = (ny * ny).powf(1.4);
++                let spill = 0.06 + 0.94 * side;
 +                body = mix(
 +                    body,
 +                    shade_color,
@@ -4239,23 +4244,12 @@ index 0000000000000000000000000000000000000000..e77b3ba7e42b7e466bc028b4c9e43b07
 +                    mix(WHITE, light, 0.64),
 +                    (0.61 + 0.92 * light_luma) * p.specular * shoulder * spill,
 +                );
-+                let kick = (0.5 - 0.5 * facing).powf(1.22 * lobe)
-+                    * bell(across - 0.18, 0.34 + 0.46 * rough)
-+                    * (0.24 + 0.54 * fill_luma + 0.28 * (1.0 - bright_site) * light_luma);
 +                body = mix(
 +                    body,
-+                    mix(WHITE, fill, 0.70),
-+                    p.specular * shoulder * kick * 0.68,
++                    mix(WHITE, mix(fill, light, 0.5), 0.12),
++                    p.rim_luminance * rim * (0.10 + 1.25 * side),
 +                );
-+                let spec = (0.13 + 0.87 * bell(across + 0.02, 0.49 + 0.44 * rough))
-+                    * favor
-+                    * (1.0 - 0.17 * bright_site);
-+                let rim_response = 0.025 + 1.13 * spec + kick;
-+                body = mix(
-+                    body,
-+                    mix(WHITE, mix(fill, light, favor), 0.21),
-+                    p.rim_luminance * rim * rim_response,
-+                );
++                body = mix(body, scale(CAST, 0.4), RIM_DARK * rim * cap);
 +                let body = [
 +                    body[0].clamp(0.0, 1.0),
 +                    body[1].clamp(0.0, 1.0),
