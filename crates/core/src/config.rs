@@ -10,6 +10,7 @@ pub struct Config {
     pub language: String,
     pub island: Island,
     pub agent: Agent,
+    pub companion: Companion,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -28,6 +29,74 @@ pub struct Island {
     pub scale: Option<f32>,
 }
 
+/// The desktop companion: a character you place anywhere that tells you what your Paseo agents do.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Companion {
+    pub enabled: bool,
+    /// The Paseo daemon's WebSocket, as the Paseo app connects to it ("wss://host.tailnet.ts.net/ws").
+    /// The password is not here: the companion asks for it once and keeps it in the system's credential store.
+    pub url: String,
+    /// The character's size in pixels at 100 % (the art's `companion.toml` may set it too; this wins when set).
+    pub size: Option<f32>,
+}
+
+/// The art folder's `companion.toml`: the character's size and, per state, how its frames play.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Art {
+    pub size: f32,
+    pub idle: Anim,
+    pub working: Anim,
+    pub ask: Anim,
+    pub done: Anim,
+    pub error: Anim,
+    pub offline: Anim,
+    pub drag: Anim,
+    pub poke: Anim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Anim {
+    pub fps: f32,
+    #[serde(rename = "loop")]
+    pub looped: bool,
+    /// How long a state that plays once stays (done, error, poke), in ms.
+    pub hold_ms: u64,
+}
+
+impl Default for Anim {
+    fn default() -> Self {
+        Self { fps: 6.0, looped: true, hold_ms: 0 }
+    }
+}
+
+impl Default for Art {
+    fn default() -> Self {
+        let once = |fps, hold_ms| Anim { fps, looped: false, hold_ms };
+        Self {
+            size: 128.0,
+            idle: Anim::default(),
+            working: Anim { fps: 8.0, ..Anim::default() },
+            ask: Anim::default(),
+            done: once(12.0, 3000),
+            error: once(10.0, 4000),
+            offline: Anim { fps: 2.0, ..Anim::default() },
+            drag: Anim::default(),
+            poke: once(12.0, 900),
+        }
+    }
+}
+
+impl Art {
+    /// The art's settings in `text`; the defaults when it does not parse.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        toml::from_str(text).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Agent {
@@ -37,7 +106,7 @@ pub struct Agent {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { language: "auto".into(), island: Island::default(), agent: Agent::default() }
+        Self { language: "auto".into(), island: Island::default(), agent: Agent::default(), companion: Companion::default() }
     }
 }
 
@@ -76,6 +145,30 @@ mod tests {
         assert_eq!(c.island.top, -49);
         assert_eq!(c.island.font_px, 13.0);
         assert_eq!(c.agent.command, "claude");
+    }
+
+    #[test]
+    fn the_companion_is_off_unless_asked_for() {
+        assert!(!Config::default().companion.enabled);
+        let c = Config::parse(
+            "[companion]
+enabled = true
+url = \"wss://h/ws\"
+",
+        )
+        .unwrap();
+        assert!(c.companion.enabled);
+        assert_eq!(c.companion.url, "wss://h/ws");
+        let a = Art::parse(
+            "size = 96
+[done]
+fps = 20
+",
+        );
+        assert_eq!(a.size, 96.0);
+        assert_eq!(a.done.fps, 20.0);
+        assert!(a.idle.looped);
+        assert_eq!(Art::parse("broken =").size, 128.0);
     }
 
     #[test]

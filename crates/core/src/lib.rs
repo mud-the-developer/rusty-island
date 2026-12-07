@@ -1,9 +1,11 @@
 //! Platform-neutral logic of rusty-island. No I/O here: everything is a pure function of its inputs, so it is tested
 //! without a desktop. The platform crates feed events in and carry the effects out.
 
+pub mod companion;
 pub mod config;
 pub mod i18n;
 pub mod island;
+pub mod paseo;
 pub mod spring;
 pub mod text;
 

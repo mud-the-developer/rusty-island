@@ -227,7 +227,7 @@ fn pills(pm: &mut Pixmap, st: &AppState, right: f32, cy: f32, s: f32, a: f32, me
 }
 
 /// The baseline that centres a line of size `px` on `cy` (cap height about 0.7 em).
-fn baseline(cy: f32, px: f32) -> f32 {
+pub(crate) fn baseline(cy: f32, px: f32) -> f32 {
     cy + px * 0.32
 }
 
@@ -250,7 +250,7 @@ fn notch(x: f32, w: f32, h: f32, r: f32, sh: f32, closed: bool) -> Option<Path> 
     b.finish()
 }
 
-fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub(crate) fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
     let k = r * 0.447_715; // 1 - kappa: control points of a circular quarter
     let mut b = PathBuilder::new();
@@ -284,14 +284,14 @@ fn pause_icon(cx: f32, cy: f32, r: f32) -> Option<Path> {
     b.finish()
 }
 
-fn fill(pm: &mut Pixmap, p: &Path, c: Rgba) {
+pub(crate) fn fill(pm: &mut Pixmap, p: &Path, c: Rgba) {
     let mut paint = Paint::default();
     paint.set_color(c.skia());
     paint.anti_alias = true;
     pm.fill_path(p, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
-fn stroke(pm: &mut Pixmap, p: &Path, c: Rgba, width: f32) {
+pub(crate) fn stroke(pm: &mut Pixmap, p: &Path, c: Rgba, width: f32) {
     let mut paint = Paint::default();
     paint.set_color(c.skia());
     paint.anti_alias = true;

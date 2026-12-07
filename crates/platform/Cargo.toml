@@ -12,12 +12,14 @@ island-core.workspace = true
 island-draw.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tungstenite = { version = "0.28", default-features = false, features = ["handshake", "native-tls"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

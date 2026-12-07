@@ -1,7 +1,9 @@
 //! The Windows backend: one per-pixel-alpha layered window (transparent pixels let clicks through), frames paced by
 //! DwmFlush only while the pill moves, and a worker thread that reads the desktop every half second.
 
+mod companion;
 mod desk;
+pub mod paseo;
 
 use crate::Island;
 use island_core::{
@@ -151,6 +153,7 @@ pub fn run(island: Island, demo: bool) {
     unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     spawn_pacer();
     spawn_reader(hwnd as usize);
+    with(|a| companion::start(&a.island.config, a.island.lang()));
     unsafe {
         SetTimer(hwnd, RAISE, 500, None);
         // WinRust's menu bar raises itself when the front window changes: follow it at once, and once more just after

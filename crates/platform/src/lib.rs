@@ -52,6 +52,11 @@ impl Island {
     }
 
     #[must_use]
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    #[must_use]
     pub fn scale(&self) -> f32 {
         self.scale
     }
