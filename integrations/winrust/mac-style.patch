@@ -66,6 +66,28 @@ index 93ad001..2d443bf 100644
  <p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
  
  <h1 align="center">WinRust</h1>
+diff --git a/ReShell/src/hotkeys.rs b/ReShell/src/hotkeys.rs
+index 3e7ce1ae0e0b76509322616f3b72e60d3aeefd96..c236ffce25cce7e41cb6db753a06a18a603512a1 100644
+GIT binary patch
+delta 1222
+zcmZux!EVz)6g*Inh-4w8(gO!HiBM~cBz0-aAtgu^xu8N16{6g%ZTwOjJG+*5-4JNy
+z3xAN$-~#HWAjF*mXFh?qcGCoe6)DR4y_tEl^YU}>`S8p46-OIk;vtS-90vQZXTNVe
+zEKNj+lu9-<Ogtv25$sVaw83#Kk<hdgs)>Xv3ZptXWh4w@IZTU?LeFV9jm^zX>?5Ky
+zwAH9fG-9I{-Q1Is#iTRJr_eN1GK6bN%cbNg@vAHBkWw*4tg!{{wV@S6rNl%G5(&-C
+z(m*N`#qzXfAE~@X$uZ%AlnhR}jT!7LIazArBNm~U$Q9MdcHoj!VcN`aL}O(L1Ja36
+z8AfVYFw-P9!^rD0zlpez;aHcbP-^Bmc0yV0SIhd);{F^(2BWa;L-)8RO9k6Gu!<zc
+zv5d#@2MWvDkZKmVZ1|&rcP)HiJ*0G04aK&T>^hB+#3Yu%C?_4cQcZd&wjZ~vGhwP9
+z9y-r(qEw2HP6PaKRd<q$EMvn0U7WZUKo}2C`?s+b?E1dbxVZeba(U-gb=CdZ*R}hz
+zgL`*pKUSS`uLiL|*4S7F+>Sny?pg9&g@k?|Zw`W&94fH+tOn=j|Gqt1yj{YJM{~IK
+zbyU<>iY=Laxa$cgwX2QF$xXU8qHVsbRJ`Z#Eg@a}EplAUKCODCg<P&;zA@IZjb<M{
+zn6r5`&79sIE!>^+)$7ttl?dHAw>LMp777d8M{|1*ybU(`oQwxm>?Ss@CsPzs6Ul|n
+zi_2fDQ)hOwxmJom$0?UtX9JeRYnqb#7lqK8a?^Bmkx}03Ekthl!H(~@!QZ~`^TM=_
+z`Fh?Job!w`qA6@GTQJ9IE&-Kwn06|JWhAK<8_Zd&wpVhN>rM5ll-K#LSMI+|OGGu#
+lZrg^W*L$`979G~@Z&=lKQ~AFs!B7=!n9Zxc#^dYd&mREsb-(}s
+
+delta 36
+scmZ4O_sC_#RhG@X>>K$fZx&add|Os>@;xy*CQa+j<r0;=%(c8+020j%!T<mO
+
 diff --git a/common/Cargo.toml b/common/Cargo.toml
 index 0580efc..8c1b6c6 100644
 --- a/common/Cargo.toml
@@ -207,7 +229,7 @@ index a445dad..7a1406e 100644
  pub fn icon_face() -> &'static str {
      static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
 diff --git a/plugins/rust-explorer/src/main.rs b/plugins/rust-explorer/src/main.rs
-index 9fcd262..65a70c7 100644
+index 9fcd262..372fb7e 100644
 --- a/plugins/rust-explorer/src/main.rs
 +++ b/plugins/rust-explorer/src/main.rs
 @@ -104,6 +104,7 @@ fn saved_place() -> Option<(bool, RECT)> {
@@ -227,6 +249,116 @@ index 9fcd262..65a70c7 100644
      let mut b: RECT = unsafe { std::mem::zeroed() };
      if unsafe { GetWindowRect(bar, &mut b) } == 0 { return fallback; }
      bar_strips(style::side(), style::style(), style::autohide(), b, sh)
+@@ -1155,7 +1158,60 @@ fn search_focus() {
+ 
+ /// Wallpaper for the desktop window.
+ mod wall {
+-    use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::{IMAGE_BITMAP, LR_LOADFROMFILE, LoadImageW}};
++    use windows_sys::Win32::{
++        Foundation::RECT,
++        Graphics::Gdi::*,
++        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
++        UI::WindowsAndMessaging::{IMAGE_BITMAP, LR_LOADFROMFILE, LoadImageW},
++    };
++
++    /// Settings > Personalisation > Background's "choose a fit": `WallpaperStyle` under HKCU\Control Panel\Desktop.
++    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
++    pub enum Fit {
++        Fill,
++        Fit,
++        Stretch,
++        Center,
++        Span,
++    }
++
++    pub fn fit_of(style: &str) -> Fit {
++        match style.trim() {
++            "6" => Fit::Fit,
++            "2" => Fit::Stretch,
++            "0" => Fit::Center, // Tile shares 0 (TileWallpaper=1): centred here
++            "22" => Fit::Span,
++            _ => Fit::Fill,
++        }
++    }
++
++    fn style() -> Fit {
++        let (key, name): (Vec<u16>, Vec<u16>) = ("Control Panel\\Desktop\0".encode_utf16().collect(), "WallpaperStyle\0".encode_utf16().collect());
++        let mut buf = [0u16; 16];
++        let mut len = (buf.len() * 2) as u32;
++        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
++        if r != 0 {
++            return Fit::Fill;
++        }
++        fit_of(&String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
++    }
++
++    /// Where a bw x bh picture goes on a cw x ch area and which part of it: (dst x, y, w, h) in the area, (src x, y, w, h)
++    /// in the picture. Fit and Center leave black around it; Fill and Span crop it to the area's aspect.
++    pub fn place(fit: Fit, bw: i32, bh: i32, cw: i32, ch: i32) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
++        match fit {
++            Fit::Fill | Fit::Span => ((0, 0, cw, ch), fill_src(bw, bh, cw, ch)),
++            Fit::Stretch => ((0, 0, cw, ch), (0, 0, bw, bh)),
++            Fit::Fit => {
++                let (w, h) = if bw as i64 * ch as i64 > bh as i64 * cw as i64 { (cw, (bh as i64 * cw as i64 / bw.max(1) as i64) as i32) } else { ((bw as i64 * ch as i64 / bh.max(1) as i64) as i32, ch) };
++                (((cw - w) / 2, (ch - h) / 2, w, h), (0, 0, bw, bh))
++            }
++            Fit::Center => {
++                let (w, h) = (bw.min(cw), bh.min(ch));
++                (((cw - w) / 2, (ch - h) / 2, w, h), ((bw - w) / 2, (bh - h) / 2, w, h))
++            }
++        }
++    }
+ 
+     /// The part of a bw x bh picture that "fill" shows on a cw x ch screen: centered, cropped to the screen's aspect.
+     /// (x, y, w, h) in the picture.
+@@ -1175,8 +1231,9 @@ mod wall {
+         v.iter().map(|r| RECT { left: r.left - vx, top: r.top - vy, right: r.right - vx, bottom: r.bottom - vy }).collect()
+     }
+ 
+-    /// The BMP for the whole virtual screen (vx, vy, cw x ch): scaled with "fill" onto each monitor on its own, so a second
+-    /// monitor of another size or aspect gets a whole picture too. 0 = no wallpaper file.
++    /// The BMP for the whole virtual screen (vx, vy, cw x ch), placed on each monitor on its own with the chosen fit (default
++    /// "fill"), so a second monitor of another size or aspect gets a whole picture too; "span" lays one picture across the
++    /// whole virtual screen, as Windows does. 0 = no wallpaper file.
+     pub fn load(vx: i32, vy: i32, cw: i32, ch: i32) -> isize {
+         let Ok(base) = std::env::var("LOCALAPPDATA") else { return 0 };
+         let path: Vec<u16> = format!(r"{base}\rs-shell\wallpaper.bmp").encode_utf16().chain([0]).collect();
+@@ -1191,12 +1248,13 @@ mod wall {
+             let (o1, o2) = (SelectObject(sdc, src), SelectObject(ddc, dst));
+             PatBlt(ddc, 0, 0, cw, ch, BLACKNESS); // the gaps between monitors of different heights
+             SetStretchBltMode(ddc, HALFTONE);
+-            let mut mons = monitors(vx, vy);
++            let fit = style();
++            let mut mons = if fit == Fit::Span { vec![] } else { monitors(vx, vy) };
+             if mons.is_empty() { mons.push(RECT { left: 0, top: 0, right: cw, bottom: ch }); }
+             for m in mons {
+                 let (mw, mh) = (m.right - m.left, m.bottom - m.top);
+-                let (sx, sy, sw, sh) = fill_src(bm.bmWidth, bm.bmHeight, mw, mh);
+-                StretchBlt(ddc, m.left, m.top, mw, mh, sdc, sx, sy, sw, sh, SRCCOPY);
++                let ((dx, dy, dw, dh), (sx, sy, sw, sh)) = place(fit, bm.bmWidth, bm.bmHeight, mw, mh);
++                StretchBlt(ddc, m.left + dx, m.top + dy, dw, dh, sdc, sx, sy, sw, sh, SRCCOPY);
+             }
+             SelectObject(sdc, o1); SelectObject(ddc, o2);
+             DeleteDC(sdc); DeleteDC(ddc); ReleaseDC(std::ptr::null_mut(), screen); DeleteObject(src);
+@@ -1206,6 +1264,18 @@ mod wall {
+ 
+     #[cfg(test)]
+     mod tests {
++        #[test]
++        fn each_fit_places_the_picture_like_windows() {
++            use super::{Fit, fit_of, place};
++            assert_eq!(fit_of("22"), Fit::Span);
++            assert_eq!(fit_of(""), Fit::Fill);
++            // a tall picture on a wide screen
++            assert_eq!(place(Fit::Fit, 960, 1440, 3440, 1440), ((1240, 0, 960, 1440), (0, 0, 960, 1440)));
++            assert_eq!(place(Fit::Fill, 960, 1440, 3440, 1440).1, (0, 519, 960, 401));
++            assert_eq!(place(Fit::Stretch, 960, 1440, 3440, 1440), ((0, 0, 3440, 1440), (0, 0, 960, 1440)));
++            assert_eq!(place(Fit::Center, 4000, 1000, 3440, 1440), ((0, 220, 3440, 1000), (280, 0, 3440, 1000)));
++        }
++
+         #[test]
+         fn fill_crops_to_the_screen_aspect() {
+             assert_eq!(super::fill_src(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
 diff --git a/plugins/topbar/src/dockfx.rs b/plugins/topbar/src/dockfx.rs
 new file mode 100644
 index 0000000..7cd9d38
