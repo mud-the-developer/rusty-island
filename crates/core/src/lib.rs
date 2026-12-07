@@ -41,7 +41,26 @@ pub struct Note {
     pub body: String,
     /// When it came, in Unix seconds; 0 when the system does not say.
     pub at: i64,
+    /// The app's own picture, when the system has one.
+    pub icon: Option<Icon>,
 }
+
+/// A picture: premultiplied RGBA, `w` × `h`. Shared between notifications of one app; two are equal when they are
+/// the same picture, so comparing snapshots does not compare pixels.
+#[derive(Debug, Clone)]
+pub struct Icon {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
+impl PartialEq for Icon {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.rgba, &other.rgba)
+    }
+}
+
+impl Eq for Icon {}
 
 impl Media {
     /// "Artist — Title", or just the title.

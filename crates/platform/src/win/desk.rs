@@ -3,7 +3,7 @@
 //!
 //! The notification and media calls follow WinRust's topbar (`notif.rs`, `quick.rs`; MIT / Apache-2.0).
 
-use island_core::{Media, Note, Snapshot};
+use island_core::{Icon, Media, Note, Snapshot};
 use std::collections::HashMap;
 use windows::{
     Media::Control::{
@@ -51,6 +51,8 @@ pub struct Reader {
     last_app: (String, String),
     /// Toasts read before, by id: reading one costs several ms, listing them all costs about as much as one.
     parsed: HashMap<u32, Note>,
+    /// Each app's logo, read once (None: it has none).
+    icons: HashMap<String, Option<Icon>>,
     looks: u32,
     last_notes: Vec<Note>,
     /// Look once more after a poke.
@@ -63,7 +65,16 @@ const KEEP: usize = 30;
 impl Reader {
     #[must_use]
     pub fn new(own: HWND) -> Self {
-        Self { own, names: HashMap::new(), last_app: Default::default(), parsed: HashMap::new(), looks: 0, last_notes: Vec::new(), recheck: false }
+        Self {
+            own,
+            names: HashMap::new(),
+            last_app: Default::default(),
+            parsed: HashMap::new(),
+            icons: HashMap::new(),
+            looks: 0,
+            last_notes: Vec::new(),
+            recheck: false,
+        }
     }
 
     pub fn read(&mut self) -> Snapshot {
@@ -124,7 +135,9 @@ impl Reader {
             list.iter()
                 .filter_map(|(id, toast)| {
                     if !self.parsed.contains_key(id) {
-                        self.parsed.insert(*id, note(*id, toast).ok()?);
+                        let mut n = note(*id, toast).ok()?;
+                        n.icon = self.icons.entry(n.app.clone()).or_insert_with(|| logo(toast)).clone();
+                        self.parsed.insert(*id, n);
                     }
                     self.parsed.get(id).cloned()
                 })
@@ -208,7 +221,96 @@ fn note(id: u32, n: &UserNotification) -> windows::core::Result<Note> {
         Some((t, rest)) => (island_core::text::one_line(&[t]), island_core::text::one_line(rest)),
         None => (String::new(), String::new()),
     };
-    Ok(Note { id: u64::from(id), app, title, body, at })
+    Ok(Note { id: u64::from(id), app, title, body, at, icon: None })
+}
+
+/// The side of a cached logo: enough for a 30 px square at 200 %.
+const LOGO: u32 = 64;
+
+/// The app's picture: its icon as the Start menu shows it, else the logo Windows keeps for its notifications.
+fn logo(n: &UserNotification) -> Option<Icon> {
+    let aumid = n.AppInfo().ok()?.AppUserModelId().ok()?.to_string();
+    shell_icon(&aumid).or_else(|| store_logo(n))
+}
+
+/// The icon of `shell:AppsFolder\<aumid>`, the app as the Start menu lists it (desktop apps too, which have no
+/// notification logo), `LOGO` pixels square.
+fn shell_icon(aumid: &str) -> Option<Icon> {
+    use windows::{
+        Win32::{
+            Foundation::SIZE,
+            UI::Shell::{FOLDERID_AppsFolder, IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemInKnownFolder, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY},
+        },
+        core::HSTRING,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC,
+    };
+    let factory: IShellItemImageFactory = unsafe { SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, &HSTRING::from(aumid)) }.ok()?;
+    let side = LOGO as i32;
+    let hb = unsafe { factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }.ok()?;
+    let hb = hb.0;
+    let mut bm: BITMAP = unsafe { std::mem::zeroed() };
+    let got = unsafe { GetObjectW(hb, std::mem::size_of::<BITMAP>() as i32, (&raw mut bm).cast()) };
+    let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+    let mut px = vec![0u8; (w.max(0) * h.max(0) * 4) as usize];
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..unsafe { std::mem::zeroed() }
+        },
+        ..unsafe { std::mem::zeroed() }
+    };
+    let rows = if got == 0 || w <= 0 || h <= 0 {
+        0
+    } else {
+        let dc = unsafe { GetDC(std::ptr::null_mut()) };
+        let rows = unsafe { GetDIBits(dc, hb, 0, h as u32, px.as_mut_ptr().cast(), &mut bi, DIB_RGB_COLORS) };
+        unsafe { ReleaseDC(std::ptr::null_mut(), dc) };
+        rows
+    };
+    unsafe { DeleteObject(hb) };
+    if rows == 0 {
+        return None;
+    }
+    // BGRA to RGBA; an icon without alpha is opaque; straight alpha is premultiplied
+    let no_alpha = px.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+    let straight = px.as_chunks::<4>().0.iter().any(|p| p[0].max(p[1]).max(p[2]) > p[3]);
+    for p in px.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        if no_alpha {
+            p[3] = 255;
+        } else if straight {
+            for c in 0..3 {
+                p[c] = (u16::from(p[c]) * u16::from(p[3]) / 255) as u8;
+            }
+        }
+    }
+    if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+        return None;
+    }
+    let pm = island_draw::Pixmap::from_vec(px, island_draw::IntSize::from_wh(w as u32, h as u32)?)?;
+    let pm = island_draw::shrink(pm, LOGO);
+    Some(Icon { w: pm.width(), h: pm.height(), rgba: pm.data().into() })
+}
+
+/// The logo a Store app gives Windows for its notifications (a PNG), at most `LOGO` pixels square.
+fn store_logo(n: &UserNotification) -> Option<Icon> {
+    use windows::{Foundation::Size, Storage::Streams::DataReader};
+    let stream = n.AppInfo().ok()?.DisplayInfo().ok()?.GetLogo(Size { Width: LOGO as f32, Height: LOGO as f32 }).ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let size = u32::try_from(stream.Size().ok()?).ok().filter(|s| (1..4_000_000).contains(s))?;
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    reader.LoadAsync(size).ok()?.join().ok()?;
+    let mut buf = vec![0u8; size as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    let pm = island_draw::Pixmap::decode_png(&buf).ok()?;
+    let pm = island_draw::shrink(pm, LOGO);
+    Some(Icon { w: pm.width(), h: pm.height(), rgba: pm.data().into() })
 }
 
 /// Windows' toasts with their ids, newest first, not read yet. None when the user has not allowed notification access.

@@ -8,7 +8,7 @@ use island_core::{
     i18n::{Key, Lang, t},
     island::{AppEvent, AppState, Feedback, Listing, Row, compact_pills},
 };
-use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Stroke, Transform};
 
 const BG: Rgba = Rgba(0, 0, 0, 250);
 const EDGE: Rgba = Rgba(255, 255, 255, 26);
@@ -392,8 +392,33 @@ fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect,
     }
 }
 
-/// A rounded square with the app's first letter, in a colour of its own (the same app, the same colour).
-fn app_icon(pm: &mut Pixmap, fonts: &mut Fonts, app: &str, x: f32, y: f32, size: f32, a: f32) {
+/// Scales a picture down to fit `max` pixels square (smaller ones as they are).
+#[must_use]
+pub fn shrink(pm: Pixmap, max: u32) -> Pixmap {
+    let k = max as f32 / pm.width().max(pm.height()) as f32;
+    if k >= 1.0 {
+        return pm;
+    }
+    let (w, h) = (((pm.width() as f32 * k).round() as u32).max(1), ((pm.height() as f32 * k).round() as u32).max(1));
+    let Some(mut out) = Pixmap::new(w, h) else { return pm };
+    let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() };
+    out.draw_pixmap(0, 0, pm.as_ref(), &paint, Transform::from_scale(k, k), None);
+    out
+}
+
+/// The app's own logo, fitted into the square; else a rounded square with its first letter, in a colour of its own
+/// (the same app, the same colour).
+#[allow(clippy::too_many_arguments)]
+fn app_icon(pm: &mut Pixmap, fonts: &mut Fonts, app: &str, icon: Option<&island_core::Icon>, x: f32, y: f32, size: f32, a: f32) {
+    if let Some(i) = icon
+        && let Some(src) = PixmapRef::from_bytes(&i.rgba, i.w, i.h)
+    {
+        let k = size / i.w.max(i.h) as f32;
+        let (dx, dy) = (x + (size - i.w as f32 * k) / 2.0, y + (size - i.h as f32 * k) / 2.0);
+        let paint = PixmapPaint { quality: FilterQuality::Bicubic, opacity: a, ..PixmapPaint::default() };
+        pm.draw_pixmap(0, 0, src, &paint, Transform::from_row(k, 0.0, 0.0, k, dx, dy), None);
+        return;
+    }
     const COLORS: [Rgba; 8] = [
         Rgba(10, 132, 255, 255),
         Rgba(94, 92, 230, 255),
@@ -471,7 +496,7 @@ fn note_card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, n: &Note, stack
         fill(pm, &p, (if hot { CARD_HOT } else { CARD_BG }).with_alpha(a));
     }
     let app = if n.app.trim().is_empty() { t(v.lang, Key::Notification) } else { n.app.as_str() };
-    app_icon(pm, fonts, app, x + 10.0 * s, y + (h - ICON * s) / 2.0, ICON * s, a);
+    app_icon(pm, fonts, app, n.icon.as_ref(), x + 10.0 * s, y + (h - ICON * s) / 2.0, ICON * s, a);
     let (l, rt) = (x + 10.0 * s + ICON * s + 10.0 * s, x + w - 12.0 * s);
     let small = px * 0.8;
     let two = n.body.trim().is_empty() || n.title.trim().is_empty();
@@ -632,12 +657,33 @@ mod tests {
     }
 
     fn note(id: u64, body: &str) -> Note {
-        Note { id, app: format!("App{id}"), title: "done".into(), body: body.into(), at: 900 }
+        Note { id, app: format!("App{id}"), title: "done".into(), body: body.into(), at: 900, icon: None }
+    }
+
+    #[test]
+    fn a_card_shows_the_apps_own_logo_and_shrinks_big_ones() {
+        // a red 128 px logo, cached at 64 px
+        let mut logo = Pixmap::new(128, 128).unwrap();
+        logo.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let logo = shrink(logo, 64);
+        assert_eq!((logo.width(), logo.height()), (64, 64));
+        let icon = island_core::Icon { w: 64, h: 64, rgba: logo.data().into() };
+        let mut n = note(1, "b");
+        n.icon = Some(icon);
+        let st = AppState { hovered: true, notes: vec![n], ..AppState::default() };
+        let mut pm = Pixmap::new(480, 200).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        let mut v = view(&st, open_height(&st, 88.0));
+        v.w = 460.0;
+        let d = draw_island(&mut pm, &mut fonts, &v);
+        let (r, _) = d.targets[1];
+        let c = pm.pixel((r.0 + 10.0 + ICON / 2.0) as u32, (r.1 + r.3 / 2.0) as u32).unwrap();
+        assert!(c.red() > 240 && c.green() < 20, "the logo's red in the square: {c:?}");
     }
 
     #[test]
     fn a_stack_unfolds_on_a_click_and_its_head_folds_it() {
-        let slack = |id| Note { id, app: "Slack".into(), title: "hi".into(), body: "b".into(), at: 900 };
+        let slack = |id| Note { id, app: "Slack".into(), title: "hi".into(), body: "b".into(), at: 900, icon: None };
         let mut st = AppState { hovered: true, notes: vec![slack(3), note(2, ""), slack(1)], ..AppState::default() };
         assert_eq!(open_height(&st, 88.0), HEAD + CARD + STACK + CARD_SHORT + GAP + BOTTOM);
         let mut pm = Pixmap::new(480, 400).unwrap();

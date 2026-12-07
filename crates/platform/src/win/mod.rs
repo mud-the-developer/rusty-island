@@ -453,7 +453,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let n = a.now() / 1000;
                 s.notes.insert(
                     0,
-                    island_core::Note { id: n, app: "rusty-island".into(), title: format!("데모 알림 {n}"), body: "demo notification".into(), at: 0 },
+                    island_core::Note {
+                        id: n,
+                        app: "rusty-island".into(),
+                        title: format!("데모 알림 {n}"),
+                        body: "demo notification".into(),
+                        at: 0,
+                        icon: None,
+                    },
                 );
                 let now_ms = a.now();
                 a.event(AppEvent::SnapshotUpdated { snapshot: s, now_ms });

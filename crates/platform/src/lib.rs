@@ -228,7 +228,7 @@ mod notifications {
     use island_core::{Note, Snapshot};
 
     fn note(id: u64) -> Note {
-        Note { id, app: format!("App{id}"), title: format!("job {id}"), body: "finished".into(), at: 0 }
+        Note { id, app: format!("App{id}"), title: format!("job {id}"), body: "finished".into(), at: 0, icon: None }
     }
 
     #[test]

@@ -382,11 +382,11 @@ mod tests {
     use super::*;
 
     fn note(id: u64, title: &str) -> Note {
-        Note { id, app: format!("App{id}"), title: title.into(), body: String::new(), at: 0 }
+        Note { id, app: format!("App{id}"), title: title.into(), body: String::new(), at: 0, icon: None }
     }
 
     fn from(id: u64, app: &str) -> Note {
-        Note { id, app: app.into(), title: "t".into(), body: String::new(), at: 0 }
+        Note { id, app: app.into(), title: "t".into(), body: String::new(), at: 0, icon: None }
     }
 
     fn snap(notes: Vec<Note>) -> Snapshot {
