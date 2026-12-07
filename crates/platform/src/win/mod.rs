@@ -184,8 +184,13 @@ fn animate() {
     }
 }
 
+/// A thread with a name, which Windows shows to profilers and debuggers.
+pub(super) fn named<F: FnOnce() + Send + 'static>(name: &str, f: F) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new().name(name.into()).spawn(f).expect("a thread")
+}
+
 fn spawn_pacer() {
-    let t = std::thread::spawn(|| {
+    let t = named("island-pacer", || {
         loop {
             if !ANIMATING.load(Relaxed) {
                 std::thread::park();
@@ -203,7 +208,7 @@ fn spawn_pacer() {
 }
 
 fn spawn_reader(hwnd: usize) {
-    std::thread::spawn(move || {
+    named("island-reader", move || {
         desk::com();
         let mut r = desk::Reader::new(hwnd as HWND);
         let mut last: Option<Snapshot> = None;
@@ -458,7 +463,12 @@ impl Drop for App {
 /// The window's DPI scale times the island's own: the config's `scale`, else WinRust's UI scale.
 fn scale_of(hwnd: HWND, config: &island_core::config::Config) -> f32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-    dpi * config.island.scale.unwrap_or_else(winrust_ui_scale).clamp(0.5, 3.0)
+    dpi * ui_factor(config.island.scale)
+}
+
+/// The size the user picked on top of DPI: `island.scale` from the config, else WinRust's UI scale.
+pub(super) fn ui_factor(fixed: Option<f32>) -> f32 {
+    fixed.unwrap_or_else(winrust_ui_scale).clamp(0.5, 3.0)
 }
 
 /// `%ProgramData%\WinRust\ui-scale.txt` (a percent), as WinRust's size page writes it; 1.0 without it.

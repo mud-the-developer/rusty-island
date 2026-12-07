@@ -11,6 +11,7 @@ use island_core::{
 };
 use island_draw::{
     Bubble, CompanionView, DashHits, DashView, Fonts, Hits, Look, Pixmap, Sprites, body_origin, companion_size, dashboard_size, draw_companion, draw_dashboard,
+    pose,
 };
 use std::{cell::RefCell, path::PathBuf, sync::mpsc::Sender, time::Instant};
 use windows_sys::Win32::{
@@ -158,6 +159,8 @@ struct Pet {
     hits: Hits,
     lang: Lang,
     scale: f32,
+    /// `island.scale` from the config, if set; else the companion follows WinRust's UI scale, like the notch.
+    ui_fixed: Option<f32>,
     size: f32,
     art: Art,
     art_dir: Option<PathBuf>,
@@ -167,6 +170,8 @@ struct Pet {
     look_since: u64,
     poke_until: u64,
     drag: Option<Drag>,
+    /// What is on screen now, when it is the user's art (the drawn stand-in moves every frame).
+    shown: Option<Shown>,
     /// The character's top-left corner on screen.
     body: POINT,
     below: bool,
@@ -186,6 +191,16 @@ fn pos_file() -> Option<PathBuf> {
     super::config_dir().map(|d| d.join("companion-pos.txt"))
 }
 
+#[derive(PartialEq)]
+struct Shown {
+    look: Look,
+    pose: (usize, i32),
+    bubble: Option<Bubble>,
+    below: bool,
+    body: (i32, i32),
+    size: (u32, u32),
+}
+
 /// Starts the companion when the config turns it on. Call on the UI thread, before its message loop.
 pub fn start(config: &Config, lang: Lang) {
     let c = &config.companion;
@@ -198,7 +213,8 @@ pub fn start(config: &Config, lang: Lang) {
     let art_dir = super::config_dir().map(|d| d.join("companion"));
     let art = art_dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("companion.toml")).ok()).map(|t| Art::parse(&t)).unwrap_or_default();
     let size = c.size.unwrap_or(art.size).clamp(32.0, 400.0);
-    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    let ui_fixed = config.island.scale;
+    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0 * super::ui_factor(ui_fixed);
     let sprites = Sprites::load(art_dir.as_deref(), art.clone(), (size * scale).round() as u32);
     let state = Companion::new(sprites.hold_ms(Look::Done).max(1500), sprites.hold_ms(Look::Error).max(1500));
     let (w, h) = companion_size(sprites.px(), scale);
@@ -224,6 +240,7 @@ pub fn start(config: &Config, lang: Lang) {
             hits: Hits::default(),
             lang,
             scale,
+            ui_fixed,
             size,
             art,
             art_dir,
@@ -233,6 +250,7 @@ pub fn start(config: &Config, lang: Lang) {
             look_since: 0,
             poke_until: 0,
             drag: None,
+            shown: None,
             body,
             below: false,
             frame_ms: 0,
@@ -332,10 +350,23 @@ impl Pet {
         let (w, h) = (self.pm.width(), self.pm.height());
         let room = h as i32 - self.sprites.px() as i32;
         self.below = self.body.y - room < work_area(self.body, true).top;
-        let view = CompanionView { look, t_ms: now - self.look_since, bubble: bubble.as_ref(), below: self.below, scale: self.scale, lang: self.lang };
-        self.hits = draw_companion(&mut self.pm, &mut self.fonts, &self.sprites, &view);
-        let (ox, oy) = body_origin(w, h, self.sprites.px(), self.below);
-        self.layer.show(&self.pm, POINT { x: self.body.x - ox as i32, y: self.body.y - oy as i32 });
+        let t_ms = now - self.look_since;
+        // most ticks of a still character change nothing: skip the redraw and the window update then
+        let key = pose(&self.sprites, look, t_ms).map(|p| Shown {
+            look,
+            pose: p,
+            bubble: bubble.clone(),
+            below: self.below,
+            body: (self.body.x, self.body.y),
+            size: (w, h),
+        });
+        if key.is_none() || key != self.shown {
+            let view = CompanionView { look, t_ms, bubble: bubble.as_ref(), below: self.below, scale: self.scale, lang: self.lang };
+            self.hits = draw_companion(&mut self.pm, &mut self.fonts, &self.sprites, &view);
+            let (ox, oy) = body_origin(w, h, self.sprites.px(), self.below);
+            self.layer.show(&self.pm, POINT { x: self.body.x - ox as i32, y: self.body.y - oy as i32 });
+            self.shown = key;
+        }
         let ms = self.sprites.frame_ms(look);
         if ms != self.frame_ms {
             self.frame_ms = ms;
@@ -392,12 +423,16 @@ impl Pet {
     }
 
     fn rescale(&mut self) {
-        let scale = unsafe { GetDpiForWindow(self.layer.hwnd) } as f32 / 96.0;
+        let scale = unsafe { GetDpiForWindow(self.layer.hwnd) } as f32 / 96.0 * super::ui_factor(self.ui_fixed);
         if (scale - self.scale).abs() < f32::EPSILON {
             return;
         }
         self.scale = scale;
+        let old = self.sprites.px() as i32;
         self.sprites = Sprites::load(self.art_dir.as_deref(), self.art.clone(), (self.size * scale).round() as u32);
+        // Grow or shrink about the feet, so the character stays standing where the user put it.
+        let d = old - self.sprites.px() as i32;
+        self.body = POINT { x: self.body.x + d / 2, y: self.body.y + d };
         let (w, h) = companion_size(self.sprites.px(), scale);
         self.pm = Pixmap::new(w, h).expect("a small surface");
     }
@@ -486,6 +521,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             p.ticks = p.ticks.wrapping_add(1);
             if p.ticks % 8 == 0 {
                 p.layer.raise();
+            }
+            if p.ticks % 64 == 0 {
+                p.rescale(); // follows a new UI scale from WinRust's settings within ~10 s
             }
             p.redraw();
         }),

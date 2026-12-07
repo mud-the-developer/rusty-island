@@ -36,7 +36,7 @@ const TARGET: &str = "rusty-island/paseo";
 /// Starts the link. `post` runs on the link's thread for each event (it posts to the window).
 pub fn spawn(url: String, post: impl Fn(Event) + Send + 'static) -> Sender<Cmd> {
     let (tx, rx) = channel();
-    std::thread::spawn(move || run(&url, &rx, &post));
+    super::named("paseo", move || run(&url, &rx, &post));
     tx
 }
 

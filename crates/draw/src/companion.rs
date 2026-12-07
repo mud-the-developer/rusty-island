@@ -91,18 +91,34 @@ impl Sprites {
     #[must_use]
     pub fn load(dir: Option<&Path>, art: Art, px: u32) -> Self {
         let px = px.clamp(24, 512);
-        let mut frames = Vec::new();
+        let mut raw = Vec::new();
         if let Some(dir) = dir {
             for look in Look::ALL {
                 let Ok(rd) = std::fs::read_dir(dir.join(look.dir())) else { continue };
                 let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png"))).collect();
                 files.sort();
-                let list: Vec<Pixmap> = files.iter().take(48).filter_map(|f| Pixmap::load_png(f).ok()).map(|p| fit(&p, px)).collect();
+                let list: Vec<Pixmap> = files.iter().take(48).filter_map(|f| Pixmap::load_png(f).ok()).collect();
                 if !list.is_empty() {
-                    frames.push((look, list));
+                    raw.push((look, list));
                 }
             }
         }
+        // Art is often drawn small on a big transparent canvas; cut the margin every frame shares (one box for all,
+        // so the character doesn't jump between states) and let the character itself fill the size.
+        let shared = raw.iter().flat_map(|(_, l)| l).filter_map(opaque_box).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+        let frames = raw
+            .into_iter()
+            .map(|(look, list)| {
+                let list = list
+                    .into_iter()
+                    .map(|p| {
+                        let cut = shared.and_then(|(x0, y0, x1, y1)| p.clone_rect(tiny_skia::IntRect::from_ltrb(x0 as i32, y0 as i32, x1 as i32, y1 as i32)?));
+                        fit(cut.as_ref().unwrap_or(&p), px)
+                    })
+                    .collect();
+                (look, list)
+            })
+            .collect();
         Self { px, art, frames }
     }
 
@@ -151,6 +167,22 @@ impl Sprites {
 }
 
 /// `src` scaled into a `px` square, centred, aspect kept.
+/// The box around a frame's visible pixels (left, top, right, bottom; exclusive), with a pixel of room for soft edges.
+fn opaque_box(p: &Pixmap) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = (p.width(), p.height());
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (i, c) in p.pixels().iter().enumerate() {
+        if c.alpha() > 8 {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    (x1 > x0).then(|| (x0.saturating_sub(1), y0.saturating_sub(1), (x1 + 1).min(w), (y1 + 1).min(h)))
+}
+
 fn fit(src: &Pixmap, px: u32) -> Pixmap {
     let mut out = Pixmap::new(px, px).expect("a small square");
     let k = px as f32 / src.width().max(src.height()) as f32;
@@ -228,11 +260,8 @@ pub fn draw_companion(pm: &mut Pixmap, fonts: &mut Fonts, sprites: &Sprites, v: 
     let (bx, by) = body_origin(pm.width(), pm.height(), px, v.below);
     let mut hits = Hits { body: (bx, by, px as f32, px as f32), ..Hits::default() };
     match sprites.frames(v.look) {
-        Some((frames, anim)) => {
-            let step = (v.t_ms as f32 * anim.fps.max(0.1) / 1000.0) as usize;
-            let i = if anim.looped { step % frames.len() } else { step.min(frames.len() - 1) };
-            // a single still frame gets a little life: whole-pixel bobs, so pixel art stays crisp and nothing is resampled
-            let lift = if frames.len() == 1 { bob(v.look, v.t_ms, px as f32) } else { 0 };
+        Some((frames, _)) => {
+            let (i, lift) = pose(sprites, v.look, v.t_ms).unwrap_or((0, 0));
             pm.draw_pixmap(bx as i32, by as i32 - lift, frames[i].as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         None => blob(pm, v.look, v.t_ms, bx, by, px as f32),
@@ -241,6 +270,18 @@ pub fn draw_companion(pm: &mut Pixmap, fonts: &mut Fonts, sprites: &Sprites, v: 
         bubble(pm, fonts, b, v, (bx, by, px as f32), &mut hits);
     }
     hits
+}
+
+/// Which of the user's frames shows at `t_ms` and how far it is lifted. Two equal poses draw the same character, so
+/// the caller can skip the redraw; None for the drawn stand-in, which changes every frame.
+#[must_use]
+pub fn pose(sprites: &Sprites, look: Look, t_ms: u64) -> Option<(usize, i32)> {
+    let (frames, anim) = sprites.frames(look)?;
+    let step = (t_ms as f32 * anim.fps.max(0.1) / 1000.0) as usize;
+    let i = if anim.looped { step % frames.len() } else { step.min(frames.len() - 1) };
+    // a single still frame gets a little life: whole-pixel bobs, so pixel art stays crisp and nothing is resampled
+    let lift = if frames.len() == 1 { bob(look, t_ms, sprites.px as f32) } else { 0 };
+    Some((i, lift))
 }
 
 /// How many pixels a single-frame character is lifted at `t_ms`: a slow breath, a hop when it asks or is happy.

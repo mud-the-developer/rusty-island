@@ -6,7 +6,7 @@ mod dashboard;
 mod island;
 mod text;
 
-pub use companion::{Bubble, CompanionView, Hits, Look, Sprites, body_origin, companion_size, draw_companion};
+pub use companion::{Bubble, CompanionView, Hits, Look, Sprites, body_origin, companion_size, draw_companion, pose};
 pub use dashboard::{DashHits, DashView, ago, dashboard_size, draw_dashboard};
 pub use island::{Accent, IslandView, SHOULDER, draw_island};
 pub use text::{FontSpec, Fonts, Weight};

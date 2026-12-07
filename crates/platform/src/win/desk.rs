@@ -1,4 +1,4 @@
-//! What the island shows, read from Windows every half second in a worker thread: the front app, the media session,
+//! What the island shows, read from Windows every half second (notifications every 2 s) in a worker thread: the front app, the media session,
 //! notifications that came since start, and the virtual desktops. Plus the actions that change them.
 //!
 //! The notification and media calls follow WinRust's topbar (`notif.rs`, `quick.rs`; MIT / Apache-2.0).
@@ -54,6 +54,10 @@ pub struct Reader {
     last_app: (String, String),
     /// Notification ids that were there at start, or that the island has shown: not news.
     old: Option<HashSet<u32>>,
+    /// Text of toasts read before, by id: reading one costs several ms, listing them all costs about as much as one.
+    parsed: HashMap<u32, (String, String)>,
+    looks: u32,
+    last_note: Option<Note>,
 }
 
 /// Notifications the island showed and Windows keeps (`dismiss_shown` off): not shown again.
@@ -62,7 +66,7 @@ static SHOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 impl Reader {
     #[must_use]
     pub fn new(own: HWND) -> Self {
-        Self { own, names: HashMap::new(), last_app: Default::default(), old: None }
+        Self { own, names: HashMap::new(), last_app: Default::default(), old: None, parsed: HashMap::new(), looks: 0, last_note: None }
     }
 
     pub fn read(&mut self) -> Snapshot {
@@ -101,14 +105,31 @@ impl Reader {
     }
 
     /// The newest notification that came since start and is not shown yet, with how many such are waiting.
+    /// Asks Windows every fourth look (every 2 s): listing the toasts costs ~6 ms of CPU, more than all else here
+    /// together, and Windows offers unpackaged apps no change event for them.
     fn notification(&mut self) -> Option<Note> {
-        let list = notes()?;
+        self.looks = self.looks.wrapping_add(1);
+        if !(self.looks - 1).is_multiple_of(4) {
+            return self.last_note.clone();
+        }
+        self.last_note = self.read_notification();
+        self.last_note.clone()
+    }
+
+    fn read_notification(&mut self) -> Option<Note> {
+        let list = toasts()?;
         let shown = SHOWN.lock().unwrap().clone();
         let old = self.old.get_or_insert_with(|| list.iter().map(|n| n.0).collect());
         old.extend(shown);
         let new: Vec<_> = list.iter().filter(|n| !old.contains(&n.0)).collect();
-        let (id, app, text) = new.first()?;
-        Some(Note { id: u64::from(*id), app: app.clone(), text: text.clone(), count: new.len() })
+        self.parsed.retain(|id, _| new.iter().any(|n| n.0 == *id));
+        let (id, toast) = new.first()?;
+        if !self.parsed.contains_key(id) {
+            let read = note(toast).ok()?;
+            self.parsed.insert(*id, read);
+        }
+        let (app, text) = self.parsed[id].clone();
+        Some(Note { id: u64::from(*id), app, text, count: new.len() })
     }
 }
 
@@ -177,21 +198,21 @@ pub fn media_toggle() {
     }
 }
 
-fn note(n: &UserNotification) -> windows::core::Result<(u32, String, String)> {
+fn note(n: &UserNotification) -> windows::core::Result<(String, String)> {
     let texts = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?;
     let parts: Vec<String> = texts.into_iter().filter_map(|t| t.Text().ok().map(|s| s.to_string())).collect();
     let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default();
-    Ok((n.Id()?, app, island_core::text::one_line(&parts)))
+    Ok((app, island_core::text::one_line(&parts)))
 }
 
-/// Windows' toasts, newest first. None when the user has not allowed notification access.
-fn notes() -> Option<Vec<(u32, String, String)>> {
+/// Windows' toasts with their ids, newest first, not read yet. None when the user has not allowed notification access.
+fn toasts() -> Option<Vec<(u32, UserNotification)>> {
     let l = UserNotificationListener::Current().ok()?;
     if l.GetAccessStatus().ok()? != UserNotificationListenerAccessStatus::Allowed {
         return None;
     }
     let all = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
-    let mut v: Vec<_> = all.into_iter().filter_map(|n| note(&n).ok()).collect();
+    let mut v: Vec<_> = all.into_iter().filter_map(|n| Some((n.Id().ok()?, n))).collect();
     v.reverse();
     Some(v)
 }

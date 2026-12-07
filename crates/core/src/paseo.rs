@@ -236,10 +236,17 @@ fn permission(r: &Value) -> Option<Permission> {
     Some(Permission { id, tool, title: s("title"), detail: s("description") })
 }
 
+/// The daemon shows a client without `all_providers` only the first providers (claude, codex, opencode), and sends every
+/// agent's streamed output to one without `selective_agent_timeline`: the companion wants all sessions, no streams.
+const CAPABILITIES: [&str; 2] = ["all_providers", "selective_agent_timeline"];
+
 /// The first frame: who we are, and the daemon password when there is one.
 #[must_use]
 pub fn hello(client_id: &str, password: Option<&str>, version: &str) -> String {
     let mut h = json!({ "type": "hello", "clientId": client_id, "clientType": "cli", "protocolVersion": 1, "appVersion": version, "capabilities": {} });
+    for c in CAPABILITIES {
+        h["capabilities"][c] = json!(true);
+    }
     if let Some(pw) = password {
         h["auth"] = json!({ "kind": "password", "password": pw });
     }
@@ -273,6 +280,9 @@ mod tests {
     fn the_hello_carries_the_password_only_when_there_is_one() {
         let h: Value = serde_json::from_str(&hello("c1", Some("pw"), "0.1")).unwrap();
         assert_eq!(h["auth"]["password"], "pw");
+        // without these the daemon hides newer providers' sessions and streams every agent's output to us
+        assert_eq!(h["capabilities"]["all_providers"], true);
+        assert_eq!(h["capabilities"]["selective_agent_timeline"], true);
         assert_eq!(h["protocolVersion"], 1);
         let h: Value = serde_json::from_str(&hello("c1", None, "0.1")).unwrap();
         assert!(h.get("auth").is_none());
