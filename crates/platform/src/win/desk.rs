@@ -57,6 +57,8 @@ pub struct Reader {
     last_notes: Vec<Note>,
     /// Look once more after a poke.
     recheck: bool,
+    /// The current track's cover and colour, read once per track: (track, tries, cover, colour).
+    cover: (String, u8, Option<Icon>, Option<[u8; 3]>),
 }
 
 /// The newest notifications the island lists; older ones stay in Windows' own notification center.
@@ -74,13 +76,15 @@ impl Reader {
             looks: 0,
             last_notes: Vec::new(),
             recheck: false,
+            cover: Default::default(),
         }
     }
 
     pub fn read(&mut self) -> Snapshot {
         let (app, title) = self.front();
         let (workspaces, active_workspace) = desktops();
-        Snapshot { app, title, media: media(), notes: self.notes(), workspaces, active_workspace }
+        let media = self.media();
+        Snapshot { app, title, media, notes: self.notes(), workspaces, active_workspace }
     }
 
     /// The front window's app and title. Shell surfaces (the taskbar, WinRust's bars, this island) keep the last one.
@@ -196,19 +200,106 @@ fn session() -> Option<Session> {
     Manager::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
 }
 
-fn media() -> Option<Media> {
-    let s = session()?;
-    let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == Status::Playing);
-    let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
-    let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-    (!title.is_empty() || !artist.is_empty()).then_some(Media { title, artist, playing })
+impl Reader {
+    /// The song the system's media session plays: title, artist, the player, where it is, and its cover (read once
+    /// per track; a player may send the cover a moment after the title, so a few looks try again).
+    fn media(&mut self) -> Option<Media> {
+        let s = session()?;
+        let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+        let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == Status::Playing);
+        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+        if title.is_empty() && artist.is_empty() {
+            return None;
+        }
+        let app = s.SourceAppUserModelId().map(|a| player_name(&a.to_string())).unwrap_or_default();
+        let track = format!("{app}|{title}|{artist}");
+        if self.cover.0 != track {
+            self.cover = (track, 0, None, None);
+        }
+        if self.cover.2.is_none() && self.cover.1 < 6 {
+            self.cover.1 += 1;
+            if let Some(art) = cover(&p) {
+                self.cover.3 = Some(island_core::tint_of(&art.rgba));
+                self.cover.2 = Some(art);
+            }
+        }
+        // 100 ns ticks; the update time counts from 1601
+        let (mut position_ms, mut duration_ms, mut updated_ms) = (0, 0, 0);
+        if let Ok(t) = s.GetTimelineProperties() {
+            let ms = |d: windows::Foundation::TimeSpan| u64::try_from(d.Duration / 10_000).unwrap_or(0);
+            let start = t.StartTime().map_or(0, ms);
+            position_ms = t.Position().map_or(0, ms).saturating_sub(start);
+            duration_ms = t.EndTime().map_or(0, ms).saturating_sub(start);
+            updated_ms = t.LastUpdatedTime().map_or(0, |d| d.UniversalTime / 10_000 - 11_644_473_600_000);
+        }
+        Some(Media { title, artist, playing, app, art: self.cover.2.clone(), tint: self.cover.3, position_ms, duration_ms, updated_ms })
+    }
 }
 
-pub fn media_toggle() {
-    if let Some(s) = session() {
-        let _ = s.TryTogglePlayPauseAsync().and_then(|a| a.join());
+/// The player's name from its app id: "Spotify.exe", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "MSEdge".
+fn player_name(aumid: &str) -> String {
+    let id = aumid.rsplit('!').next().unwrap_or(aumid);
+    let id = id.strip_suffix(".exe").or_else(|| id.strip_suffix(".EXE")).unwrap_or(id);
+    let low = id.to_ascii_lowercase();
+    let known = [("spotify", "Spotify"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("zunemusic", "Media Player"), ("vlc", "VLC")];
+    if let Some((_, name)) = known.iter().find(|(k, _)| low.contains(k)) {
+        return (*name).to_string();
     }
+    let mut c = id.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
+/// The side of a cached cover: enough for the player's 64 px square at 250 %.
+const COVER: u32 = 160;
+
+/// The track's cover, decoded by Windows (players send JPEG or PNG) and scaled to `COVER` on its short side.
+fn cover(p: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Icon> {
+    use windows::{
+        Graphics::Imaging::{
+            BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode,
+        },
+        Storage::Streams::IRandomAccessStream,
+        core::Interface,
+    };
+    let stream = p.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let stream: IRandomAccessStream = stream.cast().ok()?;
+    let dec = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
+    let (w, h) = (dec.OrientedPixelWidth().ok()?, dec.OrientedPixelHeight().ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let k = (COVER as f32 / w.min(h) as f32).min(1.0);
+    let (sw, sh) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
+    let t = BitmapTransform::new().ok()?;
+    t.SetScaledWidth(sw).ok()?;
+    t.SetScaledHeight(sh).ok()?;
+    t.SetInterpolationMode(BitmapInterpolationMode::Fant).ok()?;
+    let data = dec
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Premultiplied,
+            &t,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )
+        .ok()?
+        .join()
+        .ok()?;
+    let px = data.DetachPixelData().ok()?;
+    (px.len() == (sw * sh * 4) as usize).then(|| Icon { w: sw, h: sh, rgba: px.to_vec().into() })
+}
+
+/// Plays or pauses, or skips to the previous or next track, in the current media session.
+pub fn media(fx: &island_core::island::Effect) {
+    use island_core::island::Effect;
+    let Some(s) = session() else { return };
+    let _ = match fx {
+        Effect::MediaPrev => s.TrySkipPreviousAsync(),
+        Effect::MediaNext => s.TrySkipNextAsync(),
+        _ => s.TryTogglePlayPauseAsync(),
+    }
+    .and_then(|a| a.join());
 }
 
 fn note(id: u32, n: &UserNotification) -> windows::core::Result<Note> {

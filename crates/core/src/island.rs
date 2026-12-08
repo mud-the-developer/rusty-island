@@ -151,6 +151,7 @@ impl AppState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // the snapshot rides in one event at a time; boxing it buys nothing
 pub enum AppEvent {
     HoverChanged(bool),
     SnapshotUpdated {
@@ -194,6 +195,10 @@ pub enum AppEvent {
     ClearGroup {
         app: String,
     },
+    /// The player's buttons.
+    MediaPlayPause,
+    MediaPrev,
+    MediaNext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +215,8 @@ pub enum Effect {
         id: u64,
     },
     MediaToggle,
+    MediaPrev,
+    MediaNext,
     OpenControlCenter,
     WorkspaceUp,
     WorkspaceDown,
@@ -218,6 +225,8 @@ pub enum Effect {
 pub const NOTIFICATION_OPEN_MS: u64 = 4_200;
 pub const NOTIFICATION_DISMISS_DELAY_MS: u64 = 650;
 pub const MEDIA_FEEDBACK_MS: u64 = 950;
+/// How long the player drops down when a new track starts.
+pub const TRACK_OPEN_MS: u64 = 3_500;
 pub const MENU_FEEDBACK_MS: u64 = 1_200;
 pub const WORKSPACE_FEEDBACK_MS: u64 = 900;
 
@@ -251,6 +260,17 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             let new: Vec<Note> =
                 if state.started { snapshot.notes.iter().filter(|n| !state.notes.iter().any(|o| o.id == n.id)).cloned().collect() } else { Vec::new() };
             next.notes = snapshot.notes;
+            // a new track: the player drops down for a moment, unless a banner or the pointer is there already
+            let track = |m: &Option<Media>| m.as_ref().map(|m| (m.title.clone(), m.artist.clone()));
+            if state.started
+                && next.media.as_ref().is_some_and(|m| m.playing)
+                && track(&next.media) != track(&state.media)
+                && !next.hovered
+                && next.fresh.is_empty()
+                && next.feedback.is_none()
+            {
+                next.auto_open_until_ms = Some(now_ms + TRACK_OPEN_MS);
+            }
             next.started = true;
             settle(&mut next);
             if !new.is_empty() {
@@ -330,6 +350,15 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             }
             settle(&mut next);
         }
+        AppEvent::MediaPlayPause => {
+            // show the new state at once; the next snapshot confirms it
+            if let Some(m) = &mut next.media {
+                m.playing = !m.playing;
+            }
+            effects.push(Effect::MediaToggle);
+        }
+        AppEvent::MediaPrev => effects.push(Effect::MediaPrev),
+        AppEvent::MediaNext => effects.push(Effect::MediaNext),
         AppEvent::ClearGroup { app } => {
             for id in next.notes.iter().filter(|n| n.app == app).map(|n| n.id).collect::<Vec<_>>() {
                 forget(&mut next, &mut effects, id);
@@ -533,6 +562,39 @@ mod tests {
     fn the_banner_shows_three_and_counts_the_rest() {
         let (s, _) = arrive(vec![], (1..=5).map(|i| note(i, "n")).collect(), 0);
         assert!(matches!(s.listing(), Listing::Banner { notes, more: 2 } if notes.len() == 3));
+    }
+
+    fn song(title: &str, playing: bool) -> Option<Media> {
+        Some(Media { title: title.into(), artist: "Band".into(), playing, ..Media::default() })
+    }
+
+    fn playing(media: Option<Media>) -> AppEvent {
+        AppEvent::SnapshotUpdated { snapshot: Snapshot { media, ..Snapshot::default() }, now_ms: 1_000 }
+    }
+
+    #[test]
+    fn a_new_track_drops_the_player_down_for_a_moment() {
+        let (s, _) = reduce(&AppState::default(), playing(song("A", true)));
+        assert_eq!(s.mode, UiMode::Compact, "what plays at start is not news");
+        let (s, _) = reduce(&s, playing(song("A", true)));
+        assert_eq!(s.mode, UiMode::Compact, "the same track");
+        let (s2, _) = reduce(&s, playing(song("B", true)));
+        assert_eq!((s2.mode, s2.auto_open_until_ms), (UiMode::Open, Some(1_000 + TRACK_OPEN_MS)));
+        assert_eq!(s2.listing(), Listing::None, "the player card, not a list");
+        let (s3, _) = reduce(&s, playing(song("B", false)));
+        assert_eq!(s3.mode, UiMode::Compact, "a paused track does not pop up");
+        let (s4, _) = reduce(&s2, AppEvent::Tick { now_ms: 1_000 + TRACK_OPEN_MS });
+        assert_eq!(s4.mode, UiMode::Compact);
+    }
+
+    #[test]
+    fn the_player_buttons_skip_and_toggle() {
+        let (s, _) = reduce(&AppState::default(), playing(song("A", true)));
+        let (s, fx) = reduce(&s, AppEvent::MediaPlayPause);
+        assert_eq!((fx, s.media.as_ref().map(|m| m.playing)), (vec![Effect::MediaToggle], Some(false)));
+        assert_eq!(reduce(&s, AppEvent::MediaNext).1, vec![Effect::MediaNext]);
+        assert_eq!(reduce(&s, AppEvent::MediaPrev).1, vec![Effect::MediaPrev]);
+        assert_eq!(s.feedback, None, "no chip over the player");
     }
 
     #[test]

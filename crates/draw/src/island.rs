@@ -4,11 +4,11 @@
 
 use crate::{Fonts, Rgba, Weight};
 use island_core::{
-    Note,
+    Icon, Media, Note,
     i18n::{Key, Lang, t},
     island::{AppEvent, AppState, Feedback, Listing, Row, compact_pills},
 };
-use tiny_skia::{FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Stroke, Transform};
+use tiny_skia::{FillRule, FilterQuality, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, PixmapRef, SpreadMode, Stroke, Transform};
 
 const BG: Rgba = Rgba(0, 0, 0, 250);
 const EDGE: Rgba = Rgba(255, 255, 255, 26);
@@ -72,6 +72,8 @@ pub struct IslandView<'a> {
     pub font_px: f32,
     /// Unix seconds, for "3 min ago".
     pub now: i64,
+    /// Unix milliseconds, for the track's progress and the level bars.
+    pub now_ms: i64,
     /// The pointer on the surface, for the card under it.
     pub pointer: Option<(f32, f32)>,
 }
@@ -108,7 +110,9 @@ const HEAD: f32 = 42.0;
 const BANNER_TOP: f32 = 34.0;
 const CARD: f32 = 62.0;
 const CARD_SHORT: f32 = 48.0;
-const MEDIA_CARD: f32 = 48.0;
+const MEDIA_CARD: f32 = 56.0;
+/// The open player: cover, title, progress and buttons.
+pub const PLAYER: f32 = 174.0;
 const GAP: f32 = 6.0;
 const INSET: f32 = 12.0;
 const MORE_ROW: f32 = 26.0;
@@ -130,6 +134,7 @@ fn card_h(n: &Note) -> f32 {
 pub fn open_height(st: &AppState, rows: f32) -> f32 {
     let gaps = |n: usize| GAP * n as f32;
     match st.listing() {
+        Listing::None if shows_player(st) => PLAYER,
         Listing::None => rows,
         Listing::Banner { notes, more } => {
             BANNER_TOP + notes.iter().map(card_h).sum::<f32>() + gaps(notes.len().saturating_sub(1)) + if more > 0 { MORE_ROW } else { 0.0 } + BOTTOM
@@ -139,6 +144,12 @@ pub fn open_height(st: &AppState, rows: f32) -> f32 {
             HEAD + media + rows.iter().map(row_h).sum::<f32>() + gaps(rows.len().saturating_sub(1)) + if below > 0 { MORE_ROW } else { 0.0 } + BOTTOM
         }
     }
+}
+
+/// Whether the open island is the music player: a song is there and no other action is being confirmed.
+#[must_use]
+pub fn shows_player(st: &AppState) -> bool {
+    st.media.is_some() && st.feedback.is_none_or(|f| f == Feedback::MediaToggle)
 }
 
 fn row_h(r: &Row) -> f32 {
@@ -182,6 +193,7 @@ pub fn draw_island(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView) -> Drawn 
     let mut drawn = Drawn { rect: (x, y, w, h), ..Drawn::default() };
     if open_a > 0.0 {
         match v.state.listing() {
+            Listing::None if shows_player(v.state) => player(pm, fonts, v, (x, y, w, h), open_a, &mut drawn),
             Listing::None => card(pm, fonts, v, (x, y, w, h), open_a),
             listing => notes(pm, fonts, v, (x, y, w, h), open_a, listing, &mut drawn),
         }
@@ -192,6 +204,13 @@ pub fn draw_island(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView) -> Drawn 
 fn compact(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f32, f32, f32, f32), a: f32) {
     let s = v.scale;
     let cy = y + h / 2.0;
+    let accent = Accent::of(v.state);
+    if accent == Accent::Playing
+        && let Some(m) = &v.state.media
+    {
+        compact_song(pm, fonts, v, m, (x, y, w, h), a);
+        return;
+    }
     // workspace dots on the left: the active one wide
     let mut dx = x + 12.0 * s;
     for i in compact_pills(v.state.workspaces.len(), v.state.active_workspace) {
@@ -203,7 +222,6 @@ fn compact(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f3
         dx += dw + 4.0 * s;
     }
     // the status dot on the right
-    let accent = Accent::of(v.state);
     let right = x + w - 12.0 * s;
     if let Some(c) = accent.color()
         && let Some(p) = PathBuilder::from_circle(right - 3.5 * s, cy, 3.5 * s)
@@ -219,6 +237,173 @@ fn compact(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f3
         let tw = fonts.measure(&text, px, Weight::Bold);
         let tx = (x + (w - tw) / 2.0).max(dx + 6.0 * s);
         fonts.draw(pm, &text, tx, baseline(cy, px), px, Weight::Bold, TEXT.with_alpha(a * 0.92));
+    }
+}
+
+/// The compact notch while a song plays: its cover on the left, the title in the middle, level bars on the right.
+fn compact_song(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, m: &Media, (x, y, w, h): Rect, a: f32) {
+    let s = v.scale;
+    let cy = y + h / 2.0;
+    let side = 18.0 * s;
+    cover(pm, fonts, m, x + 10.0 * s, cy - side / 2.0, side, 5.0 * s, a);
+    let tint = tint(m);
+    let bars_w = levels(pm, m, x + w - 12.0 * s, cy, 10.0 * s, s, v.now_ms, false, tint.with_alpha(a));
+    let left = x + 10.0 * s + side + 8.0 * s;
+    let right = x + w - 12.0 * s - bars_w - 8.0 * s;
+    let px = 11.5 * s;
+    let title = if m.title.trim().is_empty() { m.artist.as_str() } else { m.title.as_str() };
+    let text = fonts.fit(&island_core::text::one_line(&[title]), px, Weight::Bold, (right - left).max(0.0));
+    let tw = fonts.measure(&text, px, Weight::Bold);
+    fonts.draw(pm, &text, left + ((right - left - tw) / 2.0).max(0.0), baseline(cy, px), px, Weight::Bold, TEXT.with_alpha(a * 0.92));
+}
+
+/// The cover's colour, or a soft white.
+fn tint(m: &Media) -> Rgba {
+    m.tint.map_or(Rgba(235, 235, 240, 255), |[r, g, b]| Rgba(r, g, b, 255))
+}
+
+/// The album cover in a rounded square; without one, a square in the cover colour with a note on it.
+#[allow(clippy::too_many_arguments)]
+fn cover(pm: &mut Pixmap, fonts: &mut Fonts, m: &Media, x: f32, y: f32, side: f32, r: f32, a: f32) {
+    let Some(path) = rrect(x, y, side, side, r) else { return };
+    if let Some(Icon { w, h, rgba }) = &m.art
+        && let Some(src) = PixmapRef::from_bytes(rgba, *w, *h)
+    {
+        // fill the square (the long side cropped), drawn through the rounded path
+        let k = side / (*w).min(*h) as f32;
+        let (dx, dy) = (x + (side - *w as f32 * k) / 2.0, y + (side - *h as f32 * k) / 2.0);
+        let shader = Pattern::new(src, SpreadMode::Pad, FilterQuality::Bicubic, a, Transform::from_row(k, 0.0, 0.0, k, dx, dy));
+        let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        return;
+    }
+    let t = tint(m);
+    let deep = Rgba((f32::from(t.0) * 0.3) as u8, (f32::from(t.1) * 0.3) as u8, (f32::from(t.2) * 0.3) as u8, 255);
+    let shader = tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(x, y),
+        tiny_skia::Point::from_xy(x + side, y + side),
+        vec![tiny_skia::GradientStop::new(0.0, t.with_alpha(a * 0.8).skia()), tiny_skia::GradientStop::new(1.0, deep.with_alpha(a).skia())],
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap_or_else(|| tiny_skia::Shader::SolidColor(deep.with_alpha(a).skia()));
+    let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    let px = side * 0.5;
+    let note = "\u{266a}";
+    let nw = fonts.measure(note, px, Weight::Bold);
+    fonts.draw(pm, note, x + (side - nw) / 2.0, baseline(y + side / 2.0, px), px, Weight::Bold, TEXT.with_alpha(a * 0.9));
+}
+
+/// Level bars right-aligned at `right`, at most `tall` high. They dance with the clock while the song plays and the
+/// caller keeps drawing (`moving`), stand still otherwise, and rest low when paused. Returns their width.
+#[allow(clippy::too_many_arguments)]
+fn levels(pm: &mut Pixmap, m: &Media, right: f32, cy: f32, tall: f32, s: f32, now_ms: i64, moving: bool, c: Rgba) -> f32 {
+    const REST: [f32; 4] = [0.55, 1.0, 0.7, 0.4];
+    const SPEED: [f32; 4] = [3.1, 4.3, 2.6, 3.7];
+    let (bw, gap) = (2.4 * s, 2.2 * s);
+    let total = REST.len() as f32 * bw + (REST.len() - 1) as f32 * gap;
+    let t = (now_ms % 600_000) as f32 / 1000.0;
+    for (i, rest) in REST.iter().enumerate() {
+        let k = if !m.playing {
+            0.22
+        } else if moving {
+            let f = SPEED[i];
+            let wave = 0.5 + 0.5 * (t * f + i as f32 * 1.7).sin();
+            let swell = 0.6 + 0.4 * (t * f * 0.37 + i as f32).cos().abs();
+            (0.3 + 0.7 * wave * swell).min(1.0)
+        } else {
+            *rest
+        };
+        let bh = (tall * k).max(bw);
+        let bx = right - total + i as f32 * (bw + gap);
+        if let Some(p) = rrect(bx, cy - bh / 2.0, bw, bh, bw / 2.0) {
+            fill(pm, &p, c);
+        }
+    }
+    total
+}
+
+/// A round button: a soft disc under the pointer, the glyph on top. Records the click target.
+#[allow(clippy::too_many_arguments)]
+fn button(pm: &mut Pixmap, v: &IslandView, cx: f32, cy: f32, radius: f32, glyph: Option<Path>, e: AppEvent, a: f32, drawn: &mut Drawn) {
+    let r = (cx - radius, cy - radius, radius * 2.0, radius * 2.0);
+    let hot = v.pointer.is_some_and(|(px_, py_)| inside(r, px_, py_));
+    if hot && let Some(p) = PathBuilder::from_circle(cx, cy, radius) {
+        fill(pm, &p, TEXT.with_alpha(a * 0.14));
+    }
+    if let Some(p) = glyph {
+        fill(pm, &p, TEXT.with_alpha(a));
+    }
+    drawn.targets.push((r, e));
+}
+
+/// The open island as a music player: the cover and the song on top with level bars, the progress line with its
+/// times, and previous / play-pause / next.
+fn player(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect, a: f32, drawn: &mut Drawn) {
+    let Some(m) = &v.state.media else { return };
+    let s = v.scale;
+    let px = v.font_px * s;
+    let fits = |bottom: f32| bottom <= y + h + 0.5;
+    let pad = 22.0 * s;
+    let (left, right) = (x + pad, x + w - pad);
+    let tint = tint(m);
+
+    // the cover, and the song beside it
+    let side = 64.0 * s;
+    let top = y + 24.0 * s;
+    cover(pm, fonts, m, left, top, side, 14.0 * s, a);
+    let l = left + side + 14.0 * s;
+    let bars_w = levels(pm, m, right, top + 10.0 * s, 16.0 * s, s, v.now_ms, true, tint.with_alpha(a));
+    let small = px * 0.8;
+    let source = if m.app.trim().is_empty() { t(v.lang, Key::NowPlaying) } else { m.app.as_str() };
+    let source = fonts.fit(source, small, Weight::Bold, (right - bars_w - 10.0 * s - l).max(0.0));
+    fonts.draw(pm, &source, l, baseline(top + 10.0 * s, small), small, Weight::Bold, tint.with_alpha(a * 0.95));
+    let (title, artist) = if m.title.trim().is_empty() { (m.artist.as_str(), "") } else { (m.title.as_str(), m.artist.as_str()) };
+    let big = px * 1.22;
+    let title = fonts.fit(&island_core::text::one_line(&[title]), big, Weight::Bold, right - l);
+    fonts.draw(pm, &title, l, baseline(top + 32.0 * s, big), big, Weight::Bold, TEXT.with_alpha(a));
+    if !artist.trim().is_empty() {
+        let artist = fonts.fit(&island_core::text::one_line(&[artist]), px, Weight::Regular, right - l);
+        fonts.draw(pm, &artist, l, baseline(top + 53.0 * s, px), px, Weight::Regular, DIM.with_alpha(a));
+    }
+
+    // the progress line with the time gone and the time left
+    let row = top + side + 20.0 * s;
+    if m.duration_ms > 0 && fits(row + 8.0 * s) {
+        let pos = m.position_at(v.now_ms);
+        let tiny = px * 0.74;
+        let gone = island_core::clock(pos);
+        let rest = format!("-{}", island_core::clock(m.duration_ms.saturating_sub(pos)));
+        let rw = fonts.measure(&rest, tiny, Weight::Regular);
+        let gw = fonts.measure(&gone, tiny, Weight::Regular);
+        let slot = fonts.measure("-0:00", tiny, Weight::Regular);
+        fonts.draw(pm, &gone, left, baseline(row, tiny), tiny, Weight::Regular, DIM.with_alpha(a * 0.85));
+        fonts.draw(pm, &rest, right - rw, baseline(row, tiny), tiny, Weight::Regular, DIM.with_alpha(a * 0.85));
+        let (bx, bh) = (left + gw.max(slot) + 10.0 * s, 4.0 * s);
+        let bw = right - rw.max(slot) - 10.0 * s - bx;
+        if bw > 0.0 {
+            if let Some(p) = rrect(bx, row - bh / 2.0, bw, bh, bh / 2.0) {
+                fill(pm, &p, TEXT.with_alpha(a * 0.16));
+            }
+            let k = (pos as f32 / m.duration_ms as f32).clamp(0.0, 1.0);
+            if k > 0.0
+                && let Some(p) = rrect(bx, row - bh / 2.0, (bw * k).max(bh), bh, bh / 2.0)
+            {
+                fill(pm, &p, tint.with_alpha(a));
+            }
+        }
+    }
+
+    // previous, play / pause, next
+    let cy = row + 34.0 * s;
+    if fits(cy + 18.0 * s) {
+        let mid = x + w / 2.0;
+        let gap = 70.0 * s;
+        button(pm, v, mid - gap, cy, 20.0 * s, skip_icon(mid - gap, cy, 8.0 * s, false), AppEvent::MediaPrev, a, drawn);
+        let glyph = if m.playing { pause_icon(mid + 1.0 * s, cy, 11.0 * s) } else { play_icon(mid + 1.5 * s, cy, 11.0 * s) };
+        button(pm, v, mid, cy, 24.0 * s, glyph, AppEvent::MediaPlayPause, a, drawn);
+        button(pm, v, mid + gap, cy, 20.0 * s, skip_icon(mid + gap, cy, 8.0 * s, true), AppEvent::MediaNext, a, drawn);
     }
 }
 
@@ -326,25 +511,30 @@ fn notes(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): Rect,
             if let Some(p) = rrect(r.0, r.1, r.2, r.3, 14.0 * s) {
                 fill(pm, &p, (if hot { CARD_HOT } else { CARD_BG }).with_alpha(a));
             }
-            let (ix, iy) = (left + 10.0 * s, cy + (r.3 - ICON * s) / 2.0);
-            if let Some(p) = rrect(ix, iy, ICON * s, ICON * s, 8.0 * s) {
-                fill(pm, &p, GREEN.with_alpha(a * 0.9));
-            }
-            let (cx, cyi) = (ix + ICON * s / 2.0, iy + ICON * s / 2.0);
-            let icon = if m.playing { pause_icon(cx + 1.0 * s, cyi, 6.0 * s) } else { play_icon(cx, cyi, 6.0 * s) };
-            if let Some(p) = icon {
-                fill(pm, &p, TEXT.with_alpha(a));
-            }
-            let l = ix + ICON * s + 10.0 * s;
+            let side = 40.0 * s;
+            let (ix, iy) = (left + 8.0 * s, cy + (r.3 - side) / 2.0);
+            cover(pm, fonts, m, ix, iy, side, 9.0 * s, a);
+            // the buttons on the right (targets before the card's own)
+            let mid = cy + r.3 / 2.0;
+            let nx = right - 22.0 * s;
+            button(pm, v, nx, mid, 15.0 * s, skip_icon(nx, mid, 6.0 * s, true), AppEvent::MediaNext, a, drawn);
+            let px_ = nx - 32.0 * s;
+            let glyph = if m.playing { pause_icon(px_ + 0.5 * s, mid, 7.5 * s) } else { play_icon(px_ + 1.0 * s, mid, 7.5 * s) };
+            button(pm, v, px_, mid, 15.0 * s, glyph, AppEvent::MediaPlayPause, a, drawn);
+            button(pm, v, nx - 64.0 * s, mid, 15.0 * s, skip_icon(nx - 64.0 * s, mid, 6.0 * s, false), AppEvent::MediaPrev, a, drawn);
+            let l = ix + side + 10.0 * s;
+            let room = (nx - 64.0 * s - 20.0 * s - l).max(0.0);
             let (title, artist) = if m.title.trim().is_empty() { (m.artist.as_str(), "") } else { (m.title.as_str(), m.artist.as_str()) };
-            let title = fonts.fit(title, px * 0.95, Weight::Bold, right - 12.0 * s - l);
+            let title = fonts.fit(title, px * 0.95, Weight::Bold, room);
             if artist.trim().is_empty() {
-                fonts.draw(pm, &title, l, baseline(cy + r.3 / 2.0, px * 0.95), px * 0.95, Weight::Bold, TEXT.with_alpha(a));
+                fonts.draw(pm, &title, l, baseline(mid, px * 0.95), px * 0.95, Weight::Bold, TEXT.with_alpha(a));
             } else {
-                fonts.draw(pm, &title, l, baseline(cy + r.3 / 2.0 - 8.0 * s, px * 0.95), px * 0.95, Weight::Bold, TEXT.with_alpha(a));
-                let artist = fonts.fit(artist, px * 0.85, Weight::Regular, right - 12.0 * s - l);
-                fonts.draw(pm, &artist, l, baseline(cy + r.3 / 2.0 + 9.0 * s, px * 0.85), px * 0.85, Weight::Regular, DIM.with_alpha(a));
+                fonts.draw(pm, &title, l, baseline(mid - 8.0 * s, px * 0.95), px * 0.95, Weight::Bold, TEXT.with_alpha(a));
+                let artist = fonts.fit(artist, px * 0.85, Weight::Regular, room);
+                fonts.draw(pm, &artist, l, baseline(mid + 9.0 * s, px * 0.85), px * 0.85, Weight::Regular, DIM.with_alpha(a));
             }
+            // the rest of the card plays or pauses
+            drawn.targets.push((r, AppEvent::MediaPlayPause));
         }
         cy += (MEDIA_CARD + GAP) * s;
     }
@@ -614,6 +804,22 @@ fn play_icon(cx: f32, cy: f32, r: f32) -> Option<Path> {
     b.finish()
 }
 
+/// Next (or previous when not `forward`): two triangles against a bar.
+fn skip_icon(cx: f32, cy: f32, r: f32, forward: bool) -> Option<Path> {
+    let d = if forward { 1.0 } else { -1.0 };
+    let mut b = PathBuilder::new();
+    for start in [-1.0f32, 0.0] {
+        let x0 = cx + d * (start * r - 0.15 * r);
+        b.move_to(x0, cy - r * 0.8);
+        b.line_to(x0 + d * r, cy);
+        b.line_to(x0, cy + r * 0.8);
+        b.close();
+    }
+    let bar = if forward { cx + 0.85 * r } else { cx - 0.85 * r - 0.28 * r };
+    b.push_rect(tiny_skia::Rect::from_xywh(bar, cy - r * 0.8, 0.28 * r, r * 1.6)?);
+    b.finish()
+}
+
 fn pause_icon(cx: f32, cy: f32, r: f32) -> Option<Path> {
     let mut b = PathBuilder::new();
     for x in [cx - r * 0.7, cx + r * 0.2] {
@@ -639,7 +845,6 @@ pub(crate) fn stroke(pm: &mut Pixmap, p: &Path, c: Rgba, width: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use island_core::Media;
 
     fn view(state: &AppState, h: f32) -> IslandView<'_> {
         IslandView {
@@ -652,6 +857,7 @@ mod tests {
             scale: 1.0,
             font_px: 13.0,
             now: 1_000,
+            now_ms: 1_000_000,
             pointer: None,
         }
     }
@@ -723,7 +929,7 @@ mod tests {
     fn the_open_card_draws_without_fonts_and_with_every_kind_of_content() {
         let mut pm = Pixmap::new(480, 100).unwrap();
         let mut fonts = Fonts::new(&[], &[]);
-        let mut st = AppState { media: Some(Media { title: "Song".into(), artist: "Band".into(), playing: true }), ..AppState::default() };
+        let mut st = AppState { media: Some(Media { title: "Song".into(), artist: "Band".into(), playing: true, ..Media::default() }), ..AppState::default() };
         draw_island(&mut pm, &mut fonts, &view(&st, 88.0));
         st.unread = 1;
         st.feedback = Some(Feedback::Workspace);
@@ -738,7 +944,7 @@ mod tests {
         let mut st = AppState { hovered: true, notes: vec![note(1, "all 25 passed"), note(2, ""), note(3, "x")], ..AppState::default() };
         let h = open_height(&st, 88.0);
         assert_eq!(h, HEAD + CARD + CARD_SHORT + CARD + 2.0 * GAP + BOTTOM);
-        st.media = Some(Media { title: "Song".into(), artist: String::new(), playing: false });
+        st.media = Some(Media { title: "Song".into(), artist: String::new(), playing: false, ..Media::default() });
         assert_eq!(open_height(&st, 88.0), h + MEDIA_CARD + GAP);
         let h = open_height(&st, 88.0);
         let mut pm = Pixmap::new(480, h as u32 + 4).unwrap();
@@ -747,14 +953,32 @@ mod tests {
         v.w = 460.0;
         let d = draw_island(&mut pm, &mut fonts, &v);
         let events: Vec<&AppEvent> = d.targets.iter().map(|t| &t.1).collect();
-        assert_eq!(events, [&AppEvent::ClearNotes, &AppEvent::NoteClicked { id: 1 }, &AppEvent::NoteClicked { id: 2 }, &AppEvent::NoteClicked { id: 3 }]);
+        let player = [AppEvent::MediaNext, AppEvent::MediaPlayPause, AppEvent::MediaPrev, AppEvent::MediaPlayPause];
+        assert_eq!(events[..5], [&AppEvent::ClearNotes, &player[0], &player[1], &player[2], &player[3]], "the song's buttons, then its card");
+        assert_eq!(events[5..], [&AppEvent::NoteClicked { id: 1 }, &AppEvent::NoteClicked { id: 2 }, &AppEvent::NoteClicked { id: 3 }]);
         // the pointer on the second card brings out its close button, which wins over the card
-        let (r, _) = d.targets[2];
+        let (r, _) = d.targets[6];
         v.pointer = Some((r.0 + 20.0, r.1 + 20.0));
         let d = draw_island(&mut pm, &mut fonts, &v);
         assert_eq!(d.at(r.0 + 20.0, r.1 + 20.0), Some(&AppEvent::NoteClicked { id: 2 }));
         let close = d.targets.iter().find(|t| t.1 == AppEvent::NoteClosed { id: 2 }).expect("a close button").0;
         assert_eq!(d.at(close.0 + 5.0, close.1 + 5.0), Some(&AppEvent::NoteClosed { id: 2 }));
+    }
+
+    #[test]
+    fn the_open_player_has_its_three_buttons_and_grows_taller() {
+        let m = Media { title: "Song".into(), artist: "Band".into(), playing: true, duration_ms: 200_000, position_ms: 50_000, ..Media::default() };
+        let st = AppState { hovered: true, media: Some(m), ..AppState::default() };
+        assert_eq!(open_height(&st, 88.0), PLAYER);
+        let mut pm = Pixmap::new(480, PLAYER as u32 + 4).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        let mut v = view(&st, PLAYER);
+        v.w = 460.0;
+        let d = draw_island(&mut pm, &mut fonts, &v);
+        let events: Vec<&AppEvent> = d.targets.iter().map(|t| &t.1).collect();
+        assert_eq!(events, [&AppEvent::MediaPrev, &AppEvent::MediaPlayPause, &AppEvent::MediaNext]);
+        let (r, _) = d.targets[2];
+        assert!(r.0 > 240.0 + 40.0, "next sits right of the middle: {r:?}");
     }
 
     #[test]

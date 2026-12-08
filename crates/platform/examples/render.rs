@@ -28,6 +28,31 @@ fn bmp(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
     std::fs::write(path, out).unwrap();
 }
 
+/// A song with a made-up cover: a sunset gradient, no real artwork.
+fn song(playing: bool, art: bool) -> Media {
+    let side = 96u32;
+    let mut px = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let t = (x + y) as f32 / (2 * side) as f32;
+            px.extend_from_slice(&[(250.0 - 60.0 * t) as u8, (90.0 + 40.0 * t) as u8, (120.0 + 110.0 * t) as u8, 255]);
+        }
+    }
+    let icon = island_core::Icon { w: side, h: side, rgba: px.into() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    Media {
+        title: "밤양갱".into(),
+        artist: "비비 (BIBI)".into(),
+        playing,
+        app: "Spotify".into(),
+        tint: Some(island_core::tint_of(&icon.rgba)),
+        art: art.then_some(icon),
+        position_ms: 61_000,
+        duration_ms: 146_000,
+        updated_ms: now,
+    }
+}
+
 /// A few made-up notifications, newest first.
 fn notes_snap() -> Snapshot {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
@@ -35,7 +60,7 @@ fn notes_snap() -> Snapshot {
     Snapshot {
         app: "Code".into(),
         title: "main.rs — rusty-island".into(),
-        media: Some(Media { title: "밤양갱".into(), artist: "비비 (BIBI)".into(), playing: true }),
+        media: Some(song(true, true)),
         notes: vec![
             n(5, "Claude Code", "✅ cargo test finished in 2m05s", "all 25 passed", 20),
             n(7, "Slack", "디자인 리뷰", "노치 목록 시안 올렸어요, 확인 부탁해요", 140),
@@ -63,13 +88,15 @@ fn main() {
             Snapshot {
                 app: "Spotify".into(),
                 title: "".into(),
-                media: Some(Media { title: "밤양갱".into(), artist: "비비 (BIBI)".into(), playing: true }),
+                media: Some(song(true, true)),
                 workspaces: vec!["1".into(), "2".into(), "3".into()],
                 active_workspace: 1,
                 ..Snapshot::default()
             },
             true,
         ),
+        ("media-paused", Lang::Ko, Snapshot { media: Some(song(false, false)), ..Snapshot::default() }, true),
+        ("compact-song", Lang::Ko, Snapshot { app: "Spotify".into(), media: Some(song(true, true)), ..Snapshot::default() }, false),
         ("banner", Lang::Ko, notes_snap(), false),
         ("list", Lang::Ko, notes_snap(), true),
         ("list-open", Lang::Ko, notes_snap(), true),

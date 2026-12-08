@@ -27,6 +27,7 @@ pub enum Key {
     Workspace,
     Notification,
     Nothing,
+    NowPlaying,
 }
 
 #[must_use]
@@ -45,6 +46,8 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::Ko, Notification) => "알림",
         (Lang::En, Nothing) => "Nothing playing",
         (Lang::Ko, Nothing) => "재생 중인 항목 없음",
+        (Lang::En, NowPlaying) => "Now playing",
+        (Lang::Ko, NowPlaying) => "지금 재생 중",
     }
 }
 

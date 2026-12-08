@@ -10,7 +10,7 @@ use island_core::{
     island::{AppEvent, AppState, Effect, UiMode, reduce},
     spring::Spring,
 };
-use island_draw::{Drawn, FontSpec, Fonts, IslandView, Pixmap, draw_island, inside, open_height};
+use island_draw::{Drawn, FontSpec, Fonts, IslandView, Pixmap, draw_island, inside, open_height, shows_player};
 
 /// The notch's sizes at 100 % scale. The compact one is as tall as WinRust's 28 px Mac menu bar; the open one grows
 /// taller when it lists notifications.
@@ -96,6 +96,7 @@ impl Island {
         if self.pm.height() != want {
             self.pm = Pixmap::new(self.pm.width(), want).expect("a surface of a few hundred pixels");
         }
+        let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let view = IslandView {
             state: &self.state,
             lang: self.lang,
@@ -105,11 +106,14 @@ impl Island {
             open_h: OPEN.1 * self.scale,
             scale: self.scale,
             font_px: self.config.island.font_px,
-            now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
+            now: unix_ms / 1000,
+            now_ms: unix_ms,
             pointer: self.pointer,
         };
         self.drawn = draw_island(&mut self.pm, &mut self.fonts, &view);
-        moving_w || moving_h
+        // the open player keeps drawing while the song plays: its level bars dance and its progress moves
+        let playing = self.state.mode == UiMode::Open && shows_player(&self.state) && self.state.media.as_ref().is_some_and(|m| m.playing);
+        moving_w || moving_h || playing
     }
 
     /// The last frame: premultiplied RGBA.

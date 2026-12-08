@@ -342,10 +342,10 @@ fn run_effect(fx: Effect, dismiss_shown: bool) {
                 desk::open_app(id);
             });
         }
-        Effect::MediaToggle => {
-            std::thread::spawn(|| {
+        Effect::MediaToggle | Effect::MediaPrev | Effect::MediaNext => {
+            std::thread::spawn(move || {
                 desk::com();
-                desk::media_toggle();
+                desk::media(&fx);
             });
         }
         Effect::WorkspaceUp => desk::switch_desktop(false),
@@ -510,4 +510,11 @@ fn winrust_ui_scale() -> f32 {
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| (100.0..=200.0).contains(v))
         .map_or(1.0, |v| v / 100.0)
+}
+
+/// The song the island would show now, as the reader sees it (for the `now-playing` example).
+#[must_use]
+pub fn now_playing() -> Option<island_core::Media> {
+    desk::com();
+    desk::Reader::new(std::ptr::null_mut()).read().media
 }

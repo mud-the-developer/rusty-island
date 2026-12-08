@@ -8,7 +8,7 @@ mod text;
 
 pub use companion::{Bubble, CompanionView, Hits, Look, Sprites, body_origin, companion_size, draw_companion, pose};
 pub use dashboard::{DashHits, DashView, ago, dashboard_size, draw_dashboard};
-pub use island::{Accent, Drawn, IslandView, Rect, SHOULDER, draw_island, inside, open_height, shrink};
+pub use island::{Accent, Drawn, IslandView, PLAYER, Rect, SHOULDER, draw_island, inside, open_height, shows_player, shrink};
 pub use text::{FontSpec, Fonts, Weight};
 pub use tiny_skia::{Color, IntSize, Pixmap};
 

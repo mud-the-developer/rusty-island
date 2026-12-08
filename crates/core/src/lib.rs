@@ -29,6 +29,16 @@ pub struct Media {
     pub title: String,
     pub artist: String,
     pub playing: bool,
+    /// The player ("Spotify"), empty when unknown.
+    pub app: String,
+    /// The album cover, when the player gives one.
+    pub art: Option<Icon>,
+    /// A colour taken from the cover, for the progress bar and the level bars.
+    pub tint: Option<[u8; 3]>,
+    /// Where the track was at `updated_ms` (Unix ms), and how long it is; 0 when the player does not say.
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_ms: i64,
 }
 
 /// One notification.
@@ -63,6 +73,15 @@ impl PartialEq for Icon {
 impl Eq for Icon {}
 
 impl Media {
+    /// How far into the track it is at `now_ms` (Unix ms): the player says where it was, and while it plays the
+    /// clock moves it on.
+    #[must_use]
+    pub fn position_at(&self, now_ms: i64) -> u64 {
+        let ran = if self.playing && self.updated_ms > 0 { u64::try_from(now_ms - self.updated_ms).unwrap_or(0) } else { 0 };
+        let p = self.position_ms + ran;
+        if self.duration_ms > 0 { p.min(self.duration_ms) } else { p }
+    }
+
     /// "Artist — Title", or just the title.
     #[must_use]
     pub fn line(&self) -> String {
@@ -71,5 +90,66 @@ impl Media {
             (a, "") => a.to_string(),
             (a, t) => format!("{a} — {t}"),
         }
+    }
+}
+
+/// "3:07", or "1:02:03" past an hour.
+#[must_use]
+pub fn clock(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// A colour for the player from its cover (premultiplied RGBA): the average of the colourful pixels, lifted so it
+/// reads on black. Grey covers give a soft white.
+#[must_use]
+pub fn tint_of(rgba: &[u8]) -> [u8; 3] {
+    let (mut sum, mut n) = ([0u64; 3], 0u64);
+    for p in rgba.as_chunks::<4>().0 {
+        if p[3] < 200 {
+            continue;
+        }
+        let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+        // colourful and not too dark count four times as much as the rest
+        let w = if hi > 60 && hi - lo > 40 { 4 } else { 1 };
+        for c in 0..3 {
+            sum[c] += u64::from(p[c]) * w;
+        }
+        n += w;
+    }
+    if n == 0 {
+        return [235, 235, 240];
+    }
+    let avg = sum.map(|v| (v / n) as f32);
+    let hi = avg[0].max(avg[1]).max(avg[2]).max(1.0);
+    let lo = avg[0].min(avg[1]).min(avg[2]);
+    if hi - lo < 18.0 {
+        return [235, 235, 240];
+    }
+    // brightest channel to 255, the others pulled up a little so dark covers still glow
+    avg.map(|c| (c / hi * 225.0 + 30.0).min(255.0) as u8)
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_moves_the_position_on_only_while_playing() {
+        let mut m = Media { position_ms: 10_000, duration_ms: 60_000, updated_ms: 1_000, playing: true, ..Media::default() };
+        assert_eq!(m.position_at(4_000), 13_000);
+        assert_eq!(m.position_at(999_000), 60_000, "never past the end");
+        m.playing = false;
+        assert_eq!(m.position_at(4_000), 10_000);
+        assert_eq!(clock(187_000), "3:07");
+        assert_eq!(clock(3_723_000), "1:02:03");
+    }
+
+    #[test]
+    fn a_red_cover_gives_a_red_tint_and_a_grey_one_white() {
+        let red: Vec<u8> = [200u8, 30, 40, 255].repeat(16);
+        let t = tint_of(&red);
+        assert!(t[0] == 255 && t[1] < 80, "{t:?}");
+        assert_eq!(tint_of(&[90u8, 90, 90, 255].repeat(16)), [235, 235, 240]);
     }
 }
