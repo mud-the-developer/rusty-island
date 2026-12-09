@@ -42,6 +42,11 @@ magnification, labels and a launch bounce. Written from scratch, kept light on m
    `cargo build --release` 후 `scripts\update-plugin.ps1`로 topbar와 rust-explorer를 설치합니다.
    이미 받은 폴더면 패치가 들어가 있는지만 확인합니다.
 
+   **버전 고정**: WinRust는 v0.8.0(`6522451`)에 고정됩니다. 원본 WinRust는 SYSTEM 예약 작업 `WinRust-update`로
+   새 릴리스를 매일 받아 오는데, 그러면 패치한 topbar와 rust-explorer가 원본으로 바뀝니다. 그래서 패치한 런처는 이 작업을
+   만들지 않고(남아 있으면 지웁니다) `autoupdate`도 아무것도 하지 않습니다. 원본 설치 프로그램이 남긴 작업은 `install.ps1`이
+   마지막에 지웁니다(UAC). 새 버전으로 올리려면 패치를 새 기준 커밋에 맞춰 다시 만든 뒤 `$base`를 바꿉니다.
+
 4. 바의 톱니바퀴를 누르고 **Theme → Mac**을 고릅니다.
 5. 큰 화면에서 바와 독이 작아 보이면 톱니바퀴 → **Size → Scale**에서 110~150 %를 고릅니다. rusty-island의 노치도 같은 값(`%ProgramData%\WinRust\ui-scale.txt`)을 따라 커집니다.
 

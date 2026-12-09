@@ -15491,3 +15491,39 @@ index 62463def297f503ef5d05033b4121545004b701c..733a2e8001fea99fa4e4d52e38201b7e
 +        );
      }
  }
+diff --git a/src/update/mod.rs b/src/update/mod.rs
+index bdde6033b46a810f85998e43718f282aadea2593..e2edf194e79ccea76779b485083e5cca9b04f983 100644
+--- a/src/update/mod.rs
++++ b/src/update/mod.rs
+@@ -15,6 +15,8 @@ use swap::swap_all;
+ const KEY: &str = include_str!("../../update-key.pub");
+ pub(crate) const BASE: &str = "https://github.com/Lemxy/WinRust/releases";
+ const TASK: &str = "WinRust-update";
++/// Mac style patch: no automatic updates (rusty-island integrations/winrust pins the upstream version).
++const PINNED: bool = true;
+ /// The "Installed apps" entry: WinRust can be removed from Windows Settings even when the downloaded exe is gone (#178).
+ const ARP: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRust";
+ 
+@@ -65,6 +67,11 @@ fn sweep() {
+ 
+ /// `autoupdate`: one check. Each file is on its own: a failed download leaves the others updated and itself as it was.
+ pub(crate) fn autoupdate() -> Result<String, String> {
++    // Mac style build: pinned to the release the patch was made for. A newer upstream release would replace the patched
++    // topbar / rust-explorer, so a leftover WinRust-update task does nothing here.
++    if PINNED {
++        return Ok(String::new());
++    }
+     sweep();
+     let work = home().join("update"); // under Program Files: a normal user cannot swap a file between check and copy
+     let _ = fs::remove_dir_all(&work);
+@@ -207,6 +214,10 @@ fn enable() -> Result<(), String> {
+     for (name, kind, data) in vals {
+         soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
+     }
++    if PINNED {
++        let _ = run("schtasks", &["/delete", "/tn", TASK, "/f"]); // an upstream install may have left it behind
++        return Ok(());
++    }
+     // SYSTEM: writes Program Files without asking. At boot (after 5 min: the network is up) and daily at a random time.
+     let task = format!(
+         "$a=New-ScheduledTaskAction -Execute '{}' -Argument autoupdate; \
