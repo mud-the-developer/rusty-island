@@ -11,7 +11,7 @@
 pub type Scale120 = u32;
 
 /// Where a canvas goes at one scale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Map {
     /// The surface's size in logical px: the layer surface's size and the viewport's destination.
     pub logical: (u32, u32),
@@ -20,14 +20,20 @@ pub struct Map {
 }
 
 impl Map {
+    /// The buffer for a surface of `logical` px at `scale120`, a size the compositor chose (the bar's width).
+    #[must_use]
+    pub fn from_logical(logical: (u32, u32), scale120: Scale120) -> Self {
+        let s = u64::from(scale120.max(1));
+        let buffer = |l: u32| ((u64::from(l) * s + 60) / 120) as u32;
+        Self { logical, buffer: (buffer(logical.0), buffer(logical.1)) }
+    }
+
     /// The surface and buffer for a canvas of `canvas` physical px at `scale120`.
     #[must_use]
     pub fn new(canvas: (u32, u32), scale120: Scale120) -> Self {
         let s = u64::from(scale120.max(1));
-        let logical = |px: u32| (u64::from(px) * 120).div_ceil(s);
-        let buffer = |l: u64| (l * s + 60) / 120;
-        let (lw, lh) = (logical(canvas.0), logical(canvas.1));
-        Self { logical: (lw as u32, lh as u32), buffer: (buffer(lw) as u32, buffer(lh) as u32) }
+        let logical = |px: u32| (u64::from(px) * 120).div_ceil(s) as u32;
+        Self::from_logical((logical(canvas.0), logical(canvas.1)), scale120)
     }
 
     /// A point on the surface (logical px, as the pointer reports it) in buffer px, where the canvas draws.
@@ -100,6 +106,14 @@ mod tests {
     fn the_integer_fallback_gives_whole_multiples() {
         let m = Map::new((975, 181), 240);
         assert_eq!(m, Map { logical: (488, 91), buffer: (976, 182) });
+    }
+
+    #[test]
+    fn a_compositor_sized_surface_gets_the_protocol_buffer() {
+        // the bar on a 1920 px panel at 125 %: 1536 logical px wide, 28 tall
+        assert_eq!(Map::from_logical((1536, 28), 150), Map { logical: (1536, 28), buffer: (1920, 35) });
+        assert_eq!(Map::from_logical((1537, 28), 150).buffer, (1921, 35), "rounded, as the protocol says");
+        assert_eq!(Map::from_logical((800, 28), 240).buffer, (1600, 56));
     }
 
     #[test]

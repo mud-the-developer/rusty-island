@@ -66,6 +66,12 @@ impl Island {
         self.scale
     }
 
+    /// The island's fonts, for the Linux bar, dock and tray menu text: one font chain, loaded once.
+    #[cfg(target_os = "linux")]
+    pub fn fonts_mut(&mut self) -> &mut Fonts {
+        &mut self.fonts
+    }
+
     pub fn set_scale(&mut self, scale: f32) {
         if (scale - self.scale).abs() > f32::EPSILON {
             let k = scale / self.scale;
