@@ -1,6 +1,7 @@
-//! `.desktop` files: an app id or desktop-entry name to the name people call the app and its icon.
+//! `.desktop` files: an app id or desktop-entry name to the name people call the app, its icon and its command line.
 
-use super::desk::DeskMsg;
+use super::{desk::DeskMsg, icons};
+use island_core::dock::AppLook;
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
     collections::HashMap,
@@ -15,6 +16,8 @@ pub struct Entry {
     pub name: Option<String>,
     /// `Icon=`: a theme name or a path.
     pub icon: Option<String>,
+    /// `Exec=`, as written (string escapes and quoting still in).
+    pub exec: Option<String>,
 }
 
 /// The XDG data dirs, most important first: `$XDG_DATA_HOME` (`~/.local/share`), then `$XDG_DATA_DIRS`
@@ -59,17 +62,113 @@ pub fn name(id: &str) -> String {
 }
 
 /// The command line of app `id`'s `.desktop` `Exec=`, split into arguments with the field codes (`%f`, `%U`, …)
-/// removed; None when there is no entry or no `Exec=`. For niri's `Spawn`.
+/// removed; None when there is no entry, no `Exec=` or one the spec calls invalid. For niri's `Spawn`.
 #[must_use]
 pub fn exec_argv(id: &str) -> Option<Vec<String>> {
-    let _ = id; // contract stub: C2
-    None
+    split_exec(entry(id)?.exec.as_deref()?)
 }
 
-/// Resolves each of `app_ids` to its [`island_core::dock::AppLook`] (`Name=`, `Icon=` through the icon theme at `px`, PNG or SVG) on a
+/// Resolves each of `app_ids` to its [`AppLook`] (`Name=`, `Icon=` through the icon theme at `px`, PNG or SVG) on a
 /// short thread, and sends them as one [`DeskMsg::DockIcons`].
 pub(super) fn looks(app_ids: Vec<String>, px: u32, tx: Sender<DeskMsg>) {
-    let _ = (app_ids, px, tx); // contract stub: C2
+    let run = move || {
+        let looks = app_ids
+            .into_iter()
+            .map(|id| {
+                let e = entry(&id);
+                let name = e.as_ref().and_then(|e| e.name.clone()).unwrap_or_else(|| id.clone());
+                let icon = match e.as_ref().and_then(|e| e.icon.as_deref()) {
+                    Some(icon) => icons::lookup(icon, px),
+                    // an app id is never a path: a window must not make the island read a file
+                    None if !id.contains('/') => icons::lookup(&id, px),
+                    None => None,
+                };
+                AppLook { app_id: id, name, icon }
+            })
+            .collect();
+        let _ = tx.send(DeskMsg::DockIcons(looks));
+    };
+    if let Err(e) = std::thread::Builder::new().name("dock-icons".into()).spawn(run) {
+        eprintln!("rusty-island: no thread: {e}");
+    }
+}
+
+/// An `Exec=` value as arguments (Desktop Entry spec 1.5): the string escapes (`\s`, `\n`, `\t`, `\r`, `\\`) undone,
+/// then split at unquoted blanks, double quotes with their `\"`, `` \` ``, `\$` and `\\` escapes resolved, the field
+/// codes removed (an argument that was only field codes goes) and `%%` made `%`. None for an unknown field code, an
+/// unterminated quote or no arguments at all.
+fn split_exec(value: &str) -> Option<Vec<String>> {
+    let mut unescaped = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            unescaped.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => unescaped.push(' '),
+            Some('n') => unescaped.push('\n'),
+            Some('t') => unescaped.push('\t'),
+            Some('r') => unescaped.push('\r'),
+            Some('\\') => unescaped.push('\\'),
+            // left for the quoting rules below
+            Some(other) => {
+                unescaped.push('\\');
+                unescaped.push(other);
+            }
+            None => unescaped.push('\\'),
+        }
+    }
+    let mut args = Vec::new();
+    // the argument so far; whether it had quotes or a field code; whether it began at all
+    let (mut arg, mut quoted, mut coded, mut open) = (String::new(), false, false, false);
+    let mut chars = unescaped.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' => {
+                if open && (!arg.is_empty() || quoted || !coded) {
+                    args.push(std::mem::take(&mut arg));
+                }
+                (quoted, coded, open) = (false, false, false);
+            }
+            '"' => {
+                (quoted, open) = (true, true);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            e @ ('"' | '`' | '$' | '\\') => arg.push(e),
+                            other => {
+                                arg.push('\\');
+                                arg.push(other);
+                            }
+                        },
+                        other => arg.push(other),
+                    }
+                }
+            }
+            '%' => {
+                open = true;
+                match chars.next()? {
+                    '%' => arg.push('%'),
+                    'f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => coded = true,
+                    _ => return None,
+                }
+            }
+            '\\' => {
+                open = true;
+                arg.extend(chars.next());
+            }
+            other => {
+                open = true;
+                arg.push(other);
+            }
+        }
+    }
+    if open && (!arg.is_empty() || quoted || !coded) {
+        args.push(arg);
+    }
+    (!args.is_empty()).then_some(args)
 }
 
 /// `<dir>/applications/<id>.desktop` in the first of `dirs` that has it, the file name compared without case.
@@ -88,7 +187,7 @@ fn same_name(p: &Path, file: &str) -> bool {
     p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(file))
 }
 
-/// `Name=` and `Icon=` of a `.desktop` file's `[Desktop Entry]` group.
+/// `Name=`, `Icon=` and `Exec=` of a `.desktop` file's `[Desktop Entry]` group.
 #[must_use]
 pub fn parse(text: &str) -> Entry {
     let mut e = Entry::default();
@@ -109,6 +208,7 @@ pub fn parse(text: &str) -> Entry {
         match key.trim() {
             "Name" => e.name = Some(value.to_string()),
             "Icon" => e.icon = Some(value.to_string()),
+            "Exec" => e.exec = Some(value.to_string()),
             _ => {}
         }
     }
@@ -120,13 +220,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn name_and_icon_come_from_the_main_group_only() {
+    fn name_icon_and_exec_come_from_the_main_group_only() {
         let e = parse(
-            "# c\n[Desktop Entry]\nType=Application\nName=Firefox\nName[ko]=파이어폭스\nGenericName=Web Browser\nIcon=firefox\n\n\
-             [Desktop Action new-window]\nName=New Window\nIcon=other\n",
+            "# c\n[Desktop Entry]\nType=Application\nName=Firefox\nName[ko]=파이어폭스\nGenericName=Web Browser\nIcon=firefox\n\
+             Exec=/usr/lib/firefox/firefox %u\n\n[Desktop Action new-window]\nName=New Window\nIcon=other\nExec=firefox --new-window %u\n",
         );
-        assert_eq!(e, Entry { name: Some("Firefox".into()), icon: Some("firefox".into()) });
+        let exec = Some("/usr/lib/firefox/firefox %u".into());
+        assert_eq!(e, Entry { name: Some("Firefox".into()), icon: Some("firefox".into()), exec });
         assert_eq!(parse("Name=Loose\n[Other]\nName=x\n"), Entry::default());
+    }
+
+    #[test]
+    fn exec_lines_lose_their_field_codes_and_keep_their_quoting() {
+        let argv = |s: &str| split_exec(s);
+        let v = |a: &[&str]| Some(a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        assert_eq!(argv("kitty"), v(&["kitty"]));
+        assert_eq!(argv("/usr/lib/firefox/firefox %u"), v(&["/usr/lib/firefox/firefox"]));
+        assert_eq!(argv("thunar %F"), v(&["thunar"]));
+        assert_eq!(argv("app %f %F %u %U %i %c %k %d %D %n %N %v %m  --x"), v(&["app", "--x"]), "every code, deprecated ones too");
+        assert_eq!(argv("app --icon=%i --name=%c"), v(&["app", "--icon=", "--name="]), "a code inside an argument leaves the rest");
+        assert_eq!(argv("app 100%% %%U"), v(&["app", "100%", "%U"]));
+        assert_eq!(argv(r#""/opt/My App/run" --title "a \"b\" \`c\` \$d \\e" """#), v(&["/opt/My App/run", "--title", r#"a "b" `c` $d \e"#, ""]));
+        assert_eq!(argv(r#"sh -c "echo \\"hi\\"""#), v(&["sh", "-c", r#"echo "hi""#]), "string escapes first, then quoting");
+        assert_eq!(argv(r"a\sb c\\\\d"), v(&["a", "b", r"c\d"]));
+        assert_eq!(argv("env  FOO=1\tapp"), v(&["env", "FOO=1", "app"]));
+        assert_eq!(argv(r#"app "unterminated"#), None);
+        assert_eq!(argv("app %x"), None, "an unknown field code makes it invalid");
+        assert_eq!(argv("app %"), None);
+        assert_eq!(argv("%U"), None, "nothing left");
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Pictures for notifications and covers: image-data hints, PNG / JPEG files and icon-theme names, scaled down.
+//! Pictures for notifications, covers, the dock and the tray: image-data hints, PNG / JPEG / SVG files and
+//! icon-theme names, scaled down.
 
 use island_core::Icon;
 use island_draw::{IntSize, Pixmap, shrink};
@@ -23,8 +24,8 @@ const MAX_SPEC: usize = 4096;
 /// How many pictures the cache keeps.
 const CACHED: usize = 32;
 
-/// The theme sizes searched, best first.
-const SIZES: [&str; 5] = ["64x64", "48x48", "128x128", "256x256", "32x32"];
+/// The icon themes searched, in order: hicolor has the apps' icons, Adwaita the symbolic and status ones.
+const THEMES: [&str; 2] = ["hicolor", "Adwaita"];
 
 /// A notification's `image-data` hint, `(iiibiiay)`: width, height, rowstride, has alpha, bits per sample, channels,
 /// straight (not premultiplied) RGB or RGBA rows.
@@ -47,7 +48,7 @@ pub fn from_image_data(d: &ImageData, max: u32) -> Option<Icon> {
     cached(&key, || image_data_rgba(d, max).and_then(|(w, h, px)| icon_of(w, h, px, max)))
 }
 
-/// The picture named by `spec`: a path, a `file://` URI or an icon-theme name (PNG only), at most `max` px. Cached.
+/// The picture named by `spec`: a path, a `file://` URI or an icon-theme name (PNG or SVG), at most `max` px. Cached.
 #[must_use]
 pub fn lookup(spec: &str, max: u32) -> Option<Icon> {
     let spec = spec.trim();
@@ -67,8 +68,27 @@ pub fn lookup(spec: &str, max: u32) -> Option<Icon> {
             let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
             cached(&format!("{max}:{spec}:{mtime}:{}", m.len()), || load(&p, max))
         }
-        None => cached(&format!("{max}:{spec}"), || load(&theme(&super::desktop::data_dirs(), spec)?, max)),
+        None => cached(&format!("{max}:{spec}"), || load(&theme(&super::desktop::data_dirs(), spec, max)?, max)),
     }
+}
+
+/// The tray's icon `name` at most `max` px, searched in the item's own `IconThemePath` first (the icon right in it,
+/// or a theme in it or in its `hicolor`), then like [`lookup`]. Cached.
+#[must_use]
+pub fn named(name: &str, theme_path: &str, max: u32) -> Option<Icon> {
+    let (name, dir) = (name.trim(), theme_path.trim());
+    if name.is_empty() || name.contains('/') || name.len() > MAX_SPEC || !dir.starts_with('/') || dir.len() > MAX_SPEC {
+        return lookup(name, max);
+    }
+    let dir = Path::new(dir);
+    let own = || {
+        ["png", "svg"]
+            .iter()
+            .map(|ext| dir.join(format!("{name}.{ext}")))
+            .find(|p| p.is_file())
+            .or_else(|| best([dir.to_path_buf(), dir.join("hicolor")].iter(), name, max))
+    };
+    cached(&format!("{max}:{}:{name}", dir.display()), || load(&own()?, max)).or_else(|| lookup(name, max))
 }
 
 /// A cover from a `file://` URL, at most [`COVER`] px. Not cached here: the MPRIS reader keeps the one it shows.
@@ -103,15 +123,58 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `icons/hicolor/<size>/apps/<name>.png` in the first data dir that has it, trying sizes best first; then
-/// `/usr/share/pixmaps/<name>.png`.
+/// Icon `name` for `px` in the [`THEMES`] of the data `dirs` (the first theme that has it wins; within it, the data
+/// dirs merge): the PNG of exactly `px`, else the nearest larger PNG, else the SVG (`scalable/`, `symbolic/`), else
+/// the nearest smaller PNG; then `/usr/share/pixmaps/<name>.png` or `.svg`.
 #[must_use]
-pub fn theme(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
-    let file = format!("{name}.png");
-    SIZES
+pub fn theme(dirs: &[PathBuf], name: &str, px: u32) -> Option<PathBuf> {
+    THEMES
         .iter()
-        .find_map(|size| dirs.iter().map(|d| d.join("icons/hicolor").join(size).join("apps").join(&file)).find(|p| p.is_file()))
-        .or_else(|| Some(Path::new("/usr/share/pixmaps").join(&file)).filter(|p| p.is_file()))
+        .find_map(|t| best(dirs.iter().map(|d| d.join("icons").join(t)).collect::<Vec<_>>().iter(), name, px))
+        .or_else(|| ["png", "svg"].iter().map(|ext| Path::new("/usr/share/pixmaps").join(format!("{name}.{ext}"))).find(|p| p.is_file()))
+}
+
+/// The best file for `name` at `px` among the theme directories `bases` (each `<base>/<N>x<N>/<context>/<name>.png`
+/// or `<base>/{scalable,symbolic}/<context>/<name>.svg`); an earlier base wins a tie.
+fn best<'a>(bases: impl Iterator<Item = &'a PathBuf>, name: &str, px: u32) -> Option<PathBuf> {
+    let (png, svg) = (format!("{name}.png"), format!("{name}.svg"));
+    // the nearest larger (or exact) PNG and the nearest smaller one, by size; the first SVG
+    let mut up: Option<(u32, PathBuf)> = None;
+    let mut down: Option<(u32, PathBuf)> = None;
+    let mut vector: Option<PathBuf> = None;
+    for base in bases {
+        let Ok(dirs) = std::fs::read_dir(base) else { continue };
+        let mut dirs: Vec<(String, PathBuf)> = dirs.flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.path()))).collect();
+        dirs.sort();
+        for (dname, dir) in dirs {
+            let size = match dname.as_str() {
+                "scalable" | "symbolic" => None,
+                d => match d.split_once('x').map(|(w, h)| (w.parse::<u32>(), h.parse::<u32>())) {
+                    Some((Ok(w), Ok(h))) if w == h && w > 0 => Some(w),
+                    _ => continue,
+                },
+            };
+            let better = match size {
+                None => vector.is_none(),
+                Some(s) if s >= px => up.as_ref().is_none_or(|(u, _)| s < *u),
+                Some(s) => down.as_ref().is_none_or(|(d, _)| s > *d),
+            };
+            if !better {
+                continue;
+            }
+            let Ok(contexts) = std::fs::read_dir(&dir) else { continue };
+            let mut contexts: Vec<PathBuf> = contexts.flatten().map(|e| e.path()).collect();
+            contexts.sort();
+            let file = if size.is_some() { &png } else { &svg };
+            let Some(found) = contexts.into_iter().map(|c| c.join(file)).find(|p| p.is_file()) else { continue };
+            match size {
+                None => vector = Some(found),
+                Some(s) if s >= px => up = Some((s, found)),
+                Some(s) => down = Some((s, found)),
+            }
+        }
+    }
+    up.map(|u| u.1).or(vector).or(down.map(|d| d.1))
 }
 
 /// The file's metadata when it is a regular file of at most [`MAX_FILE`]: never a device, a FIFO or a directory.
@@ -206,7 +269,8 @@ fn image_data_rgba(d: &ImageData, max: u32) -> Option<(u32, u32, Vec<u8>)> {
     Some((ow as u32, oh as u32, out))
 }
 
-fn icon_of(w: u32, h: u32, px: Vec<u8>, max: u32) -> Option<Icon> {
+/// Premultiplied RGBA `px` of `w` × `h` as an [`Icon`] of at most `max` px.
+pub(super) fn icon_of(w: u32, h: u32, px: Vec<u8>, max: u32) -> Option<Icon> {
     let pm = shrink(Pixmap::from_vec(px, IntSize::from_wh(w, h)?)?, max);
     Some(Icon { w: pm.width(), h: pm.height(), rgba: pm.data().into() })
 }
@@ -325,14 +389,59 @@ mod tests {
     fn theme_icons_are_found_by_size_preference_then_pixmaps() {
         let root = std::env::temp_dir().join(format!("ri-theme-{}", std::process::id()));
         let (a, b) = (root.join("a"), root.join("b"));
-        for (d, size) in [(&a, "32x32"), (&b, "48x48"), (&b, "32x32")] {
-            let dir = d.join("icons/hicolor").join(size).join("apps");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("app.png"), b"x").unwrap();
+        let put = |d: &Path, rel: &str| {
+            let p = d.join("icons").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        };
+        for (d, rel) in [
+            (&a, "hicolor/32x32/apps/app.png"),
+            (&b, "hicolor/48x48/apps/app.png"),
+            (&b, "hicolor/32x32/apps/app.png"),
+            (&a, "hicolor/scalable/apps/app.svg"),
+            (&b, "hicolor/256x256/apps/app.png"),
+            (&b, "hicolor/96x96/apps/app.png"),
+            (&a, "hicolor/64x64@2/apps/app.png"),
+            (&a, "hicolor/64x64/status/app.png"),
+            (&b, "hicolor/64x64/apps/app.png"),
+            (&b, "Adwaita/symbolic/status/net-symbolic.svg"),
+            (&a, "Adwaita/16x16/status/net-symbolic.png"),
+            (&b, "hicolor/16x16/apps/net-symbolic.png"),
+        ] {
+            put(d, rel);
         }
         let dirs = vec![a.clone(), b.clone()];
-        assert_eq!(theme(&dirs, "app"), Some(b.join("icons/hicolor/48x48/apps/app.png")), "48 beats 32 wherever it is");
-        assert_eq!(theme(&dirs, "ri-no-such-icon"), None);
+        let found = |name: &str, px: u32| theme(&dirs, name, px).map(|p| p.strip_prefix(&root).unwrap().display().to_string());
+        assert_eq!(found("app", 64).as_deref(), Some("a/icons/hicolor/64x64/status/app.png"), "exact, in any context, the first data dir first");
+        assert_eq!(found("app", 50).as_deref(), Some("a/icons/hicolor/64x64/status/app.png"), "the nearest larger");
+        assert_eq!(found("app", 100).as_deref(), Some("b/icons/hicolor/256x256/apps/app.png"));
+        assert_eq!(found("app", 300).as_deref(), Some("a/icons/hicolor/scalable/apps/app.svg"), "the SVG before a smaller PNG");
+        assert_eq!(found("net-symbolic", 24).as_deref(), Some("b/icons/hicolor/16x16/apps/net-symbolic.png"), "hicolor first");
+        assert_eq!(theme(&dirs, "ri-no-such-icon", 64), None);
+        std::fs::remove_dir_all(b.join("icons/hicolor")).unwrap();
+        assert_eq!(found("net-symbolic", 24).as_deref(), Some("b/icons/Adwaita/symbolic/status/net-symbolic.svg"), "then Adwaita");
+        std::fs::remove_dir_all(a.join("icons/hicolor/scalable")).unwrap();
+        assert_eq!(found("app", 300).as_deref(), Some("a/icons/hicolor/64x64/status/app.png"), "the nearest smaller last");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tray_icons_are_searched_in_the_items_theme_path_first() {
+        let root = std::env::temp_dir().join(format!("ri-tray-theme-{}", std::process::id()));
+        let save = |rel: &str, w: u32| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut pm = Pixmap::new(w, w).unwrap();
+            pm.fill(island_draw::Color::from_rgba8(1, 2, 3, 255));
+            pm.save_png(p).unwrap();
+        };
+        save("flat/ri-flat-icon.png", 5);
+        save("themed/hicolor/22x22/apps/ri-themed-icon.png", 22);
+        let dir = |d: &str| root.join(d).display().to_string();
+        assert_eq!(named("ri-flat-icon", &dir("flat"), 64).map(|i| i.w), Some(5));
+        assert_eq!(named("ri-themed-icon", &dir("themed"), 64).map(|i| i.w), Some(22));
+        assert_eq!(named("ri-flat-icon", &dir("themed"), 64), None);
+        assert_eq!(named("ri-flat-icon", "relative/dir", 64), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
