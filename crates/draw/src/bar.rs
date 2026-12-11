@@ -598,8 +598,9 @@ mod tests {
     fn a_narrow_bar_drops_the_tray_before_the_clock() {
         let mut fonts = Fonts::new(&[], &[]);
         let st = full_state("x");
-        // without fonts the right group's items are their icons: room for the clock through the volume (148 px)
-        let mut pm = Pixmap::new(700, 28).unwrap();
+        // without fonts the right group's items are their icons: room for the clock through the volume (160 px, with
+        // the control-center glyph and the moon)
+        let mut pm = Pixmap::new(740, 28).unwrap();
         let l = BarLayout { scale: 1.0, center_gap_px: 400.0, lang: Lang::En };
         let d = draw_bar(&mut pm, &mut fonts, &st, &l);
         assert_sane(&d, &pm, &l);
