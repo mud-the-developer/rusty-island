@@ -77,7 +77,6 @@ impl Prompt {
 impl App {
     /// Asks for the password of Wi-Fi network `ssid`; the answer comes back as `DeskMsg::Password`. A prompt already
     /// open for another network is cancelled (its answer is `psk: None`).
-    #[allow(dead_code, reason = "W2's Wi-Fi join calls it")]
     pub(super) fn ask_password(&mut self, ssid: String) {
         self.close_prompt();
         // one keyboard surface at a time

@@ -27,7 +27,6 @@ pub(super) enum Owner {
     /// A tray item's dbusmenu: `Event(id, "clicked")`, then `Event(0, "closed")`.
     Tray(TrayKey),
     /// A dock app's menu (by its app id as the dock item has it): W3's `dock_menu_event` / `dock_menu_closed`.
-    #[allow(dead_code, reason = "W3's dock menu opens it")]
     Dock(String),
 }
 
@@ -37,7 +36,6 @@ pub(super) enum Parent {
     /// Opens below the anchor.
     Bar,
     /// Opens above the anchor.
-    #[allow(dead_code, reason = "W3's dock menu opens it")]
     Dock,
 }
 

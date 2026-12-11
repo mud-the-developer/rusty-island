@@ -42,7 +42,7 @@ pub enum DeskMsg {
     Ime(Option<Ime>),
     /// A new minute began. From `clock.rs`.
     Clock(LocalTime),
-    /// The UE dashboard's status changed (None: unreachable or empty). From `ue.rs`.
+    /// The UE dashboard's status changed (None: unreachable or empty). From `uesse.rs`.
     Ue(Option<Ue>),
     /// A tray item came, changed or went. From `tray.rs`.
     Tray(TrayEvent),

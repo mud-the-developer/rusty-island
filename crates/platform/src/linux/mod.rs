@@ -190,7 +190,6 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
         dock: None,
         popup: None,
         menu_ask: None,
-        live: activity::Live::default(),
         center: control::Center::default(),
         launcher: launcher::Launcher::default(),
         prompt: prompt::Prompt::default(),
@@ -270,8 +269,6 @@ struct App {
     popup: Option<PopupMenu>,
     /// The tray menu a click asked for and waits for.
     menu_ask: Option<MenuAsk>,
-    /// W1: the activities' main-thread state.
-    live: activity::Live,
     /// W2: the control center.
     center: control::Center,
     /// W4: the launcher, the password prompt, the keyboard.
@@ -349,7 +346,6 @@ impl App {
     }
 
     /// W1 changed `self.island.activities`: tick while one waits for its deadline, and draw what it shows.
-    #[allow(dead_code, reason = "W1's activity glue calls it")]
     fn activities_changed(&mut self) {
         self.keep_ticking();
         self.animate();
@@ -507,7 +503,6 @@ impl App {
     }
 
     /// Carries out a launcher command through its owner.
-    #[allow(dead_code, reason = "W4's launcher calls it")]
     fn run_command(&mut self, c: Command) {
         match c {
             Command::UeLogs(start) => self.ctl.ue_logs(start),

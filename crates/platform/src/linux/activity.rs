@@ -29,16 +29,10 @@ pub enum ActivityMsg {
     Ue(UeUpdate),
 }
 
-/// W1's main-thread state beside `Island::activities`: none, every rule's state is in `Activities` (where it is
-/// tested). The contract's `App::live` field holds it until Main drops the field.
-#[derive(Debug, Default)]
-pub(super) struct Live {}
-
 impl App {
     /// A reader's part is about to be applied to the desk (`self.desk.parts` / `self.desk.brightness` still hold the
     /// old values): the volume, brightness, input method and battery triggers.
     pub(super) fn activity_part(&mut self, part: &DeskMsg) {
-        let Live {} = self.live;
         let now = self.now();
         let levels = !self.desk.parts.center_open;
         let a = &mut self.island.activities;
