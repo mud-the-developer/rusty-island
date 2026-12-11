@@ -142,6 +142,37 @@ pub enum BarHit {
 /// The clock's text: "12월 12일 (토) 03:40" in Korean, "Sat 12 Dec 03:40" in English.
 #[must_use]
 pub fn clock_text(t: &LocalTime, lang: Lang) -> String {
-    let _ = (t, lang);
-    todo!("D: the clock text") // contract stub
+    const KO_DAYS: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
+    const EN_DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const EN_MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let wd = usize::from(t.weekday);
+    match lang {
+        Lang::Ko => {
+            let day = KO_DAYS.get(wd).copied().unwrap_or("?");
+            format!("{}월 {}일 ({day}) {:02}:{:02}", t.month, t.day, t.hour, t.minute)
+        }
+        Lang::En => {
+            let day = EN_DAYS.get(wd).copied().unwrap_or("?");
+            let month = usize::from(t.month).checked_sub(1).and_then(|m| EN_MONTHS.get(m)).copied().unwrap_or("?");
+            format!("{day} {} {month} {:02}:{:02}", t.day, t.hour, t.minute)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_reads_like_the_menu_bar_in_both_languages() {
+        let t = LocalTime { year: 2026, month: 12, day: 12, weekday: 5, hour: 3, minute: 40 };
+        assert_eq!(clock_text(&t, Lang::Ko), "12월 12일 (토) 03:40");
+        assert_eq!(clock_text(&t, Lang::En), "Sat 12 Dec 03:40");
+        let t = LocalTime { year: 2027, month: 1, day: 4, weekday: 0, hour: 23, minute: 5 };
+        assert_eq!(clock_text(&t, Lang::Ko), "1월 4일 (월) 23:05");
+        assert_eq!(clock_text(&t, Lang::En), "Mon 4 Jan 23:05");
+        // out-of-range fields never panic
+        let bad = LocalTime { month: 0, weekday: 9, ..t };
+        assert_eq!(clock_text(&bad, Lang::En), "? 4 ? 23:05");
+    }
 }
