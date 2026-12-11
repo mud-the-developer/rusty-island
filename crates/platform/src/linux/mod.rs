@@ -1,5 +1,7 @@
-//! The Linux backend (niri and other wlroots-style compositors): one layer-shell surface at the top centre of an
-//! output, frames drawn only while the pill moves, and reader threads for niri, notifications and MPRIS (`desk`).
+//! The Linux backend (niri and other wlroots-style compositors): layer-shell surfaces on one output (the island at
+//! the top centre, and with `[bar]` / `[dock]` the bar across the top and the dock at the bottom, see `panels`),
+//! frames drawn only while something moves or changes, and reader threads for niri, notifications, MPRIS and the
+//! bar's sources (`desk`).
 
 pub mod audio;
 pub mod cli;
@@ -14,15 +16,19 @@ pub mod net;
 pub mod niri;
 pub mod notes;
 pub mod notify;
+mod panels;
 pub mod power;
 pub mod scale;
+mod surface;
 pub mod svgicon;
 pub mod tray;
 pub mod ue;
 
 use self::{
     desk::{Control, Desk, DeskCtl, DeskMsg, MediaOp, Reason, StartError},
+    panels::{Bar, Dock, Menu, MenuAsk},
     scale::{Map, Scale120},
+    surface::Surface,
 };
 use crate::Island;
 use island_core::{
@@ -30,9 +36,10 @@ use island_core::{
     island::{AppEvent, Effect},
 };
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
+    compositor::{CompositorHandler, CompositorState},
     delegate_dispatch2, delegate_registry,
     dispatch2::Dispatch2,
+    globals::GlobalData,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{
@@ -41,7 +48,7 @@ use smithay_client_toolkit::{
         },
         calloop_wayland_source::WaylandSource,
     },
-    registry::{ProvidesRegistryState, RegistryState},
+    registry::{ProvidesRegistryState, RegistryState, SimpleGlobal},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
@@ -50,11 +57,9 @@ use smithay_client_toolkit::{
     shell::{
         WaylandSurface,
         wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+        xdg::popup::{Popup, PopupConfigure, PopupHandler},
     },
-    shm::{
-        Shm, ShmHandler,
-        slot::{Buffer, SlotPool},
-    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
 };
 use std::{
     collections::HashMap,
@@ -63,7 +68,7 @@ use std::{
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
-    protocol::{wl_output, wl_pointer::WlPointer, wl_seat::WlSeat, wl_shm, wl_surface::WlSurface},
+    protocol::{wl_output, wl_pointer::WlPointer, wl_seat::WlSeat, wl_surface::WlSurface},
 };
 use wayland_protocols::wp::{
     cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
@@ -73,9 +78,12 @@ use wayland_protocols::wp::{
     },
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
-use wayland_protocols::xdg::activation::v1::client::{
-    xdg_activation_token_v1::{self, XdgActivationTokenV1},
-    xdg_activation_v1::XdgActivationV1,
+use wayland_protocols::xdg::{
+    activation::v1::client::{
+        xdg_activation_token_v1::{self, XdgActivationTokenV1},
+        xdg_activation_v1::XdgActivationV1,
+    },
+    shell::client::{xdg_positioner::XdgPositioner, xdg_wm_base::XdgWmBase},
 };
 
 /// How often `Tick` comes while the island waits for a deadline (a banner, feedback), as on Windows.
@@ -114,11 +122,14 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
     let handle = event_loop.handle();
 
     // an empty desk first: whatever the readers find from now on is news, the notification that started us too
-    let desk = Desk::default();
+    let mut desk = Desk::default();
+    if island.config.dock.enabled {
+        desk.pins = island.config.dock.pins.clone();
+    }
     let last = desk.snapshot();
     island.event(AppEvent::SnapshotUpdated { snapshot: last.clone(), now_ms: 0 });
     let (tx, rx) = channel::channel();
-    // E: also start the bar's readers (with `[bar] enabled`); their parts land in `desk` and `apply` says so
+    // with `[bar] enabled` the bar's readers start too; their parts land in `desk` and `apply` says which view changed
     let ctl = match DeskCtl::start(tx, &island.config) {
         Ok(ctl) => ctl,
         Err(StartError::NameTaken { owner }) => {
@@ -141,15 +152,23 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
         seats: SeatState::new(&globals, &qh),
         cursor_shape: CursorShapeManager::bind(&globals, &qh).ok(),
         activation: globals.bind(&qh, 1..=1, Own).ok(),
+        // xdg_wm_base answers its pings through sctk (GlobalData); version 5 is all the popup asks for
+        xdg: globals.bind::<XdgWmBase, _, _>(&qh, 1..=5, GlobalData).ok().map(SimpleGlobal::from_bound),
         compositor,
         layer_shell,
         shm,
         pool,
         fractional,
+        output: None,
         surface: None,
+        bar: None,
+        dock: None,
+        menu: None,
+        menu_ask: None,
         pointer: None,
         hovered: false,
         wheel: Wheel::default(),
+        bar_wheel: Wheel::default(),
         tick: None,
         expiry: HashMap::new(),
         opening: Vec::new(),
@@ -186,7 +205,7 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
     }
 }
 
-/// The main thread's state: the island, the desk it shows, and the one layer surface.
+/// The main thread's state: the island, the desk it shows, and the layer surfaces on one output.
 struct App {
     island: Island,
     desk: Desk,
@@ -202,15 +221,31 @@ struct App {
     compositor: CompositorState,
     layer_shell: LayerShell,
     shm: Shm,
+    /// Every surface's buffers.
     pool: SlotPool,
     fractional: Option<(WpFractionalScaleManagerV1, WpViewporter)>,
     cursor_shape: Option<CursorShapeManager>,
     activation: Option<XdgActivationV1>,
-    surface: Option<Surface>,
+    /// For the tray menu's popup; None: no tray menus.
+    xdg: Option<SimpleGlobal<XdgWmBase, 5>>,
+    /// The output the surfaces are on; None while there are none.
+    output: Option<wl_output::WlOutput>,
+    /// The island's surface.
+    surface: Option<IslandSurface>,
+    /// The bar (`[bar] enabled`).
+    bar: Option<Bar>,
+    /// The dock (`[dock] enabled`).
+    dock: Option<Dock>,
+    /// The open tray menu.
+    menu: Option<Menu>,
+    /// The tray menu a right click asked for and waits for.
+    menu_ask: Option<MenuAsk>,
     pointer: Option<Pointer>,
     /// Whether the pointer is on the pill.
     hovered: bool,
     wheel: Wheel,
+    /// The wheel over the bar's volume item.
+    bar_wheel: Wheel,
     tick: Option<RegistrationToken>,
     /// Notifications' expiry timers, by id.
     expiry: HashMap<u64, RegistrationToken>,
@@ -219,24 +254,19 @@ struct App {
     opening: Vec<Opening>,
 }
 
-/// The island's layer surface on one output.
-struct Surface {
+/// The island's layer surface.
+struct IslandSurface {
     layer: LayerSurface,
-    output: wl_output::WlOutput,
-    fractional: Option<(WpFractionalScaleV1, WpViewport)>,
-    /// The compositor's scale for this surface; 120 × the buffer scale without fractional scaling.
-    scale120: Scale120,
-    /// The surface and buffer sizes last committed (zero before the first).
-    map: Map,
-    /// The frame's buffers: one the compositor may still read, one to draw into while the pill moves.
-    buffers: Vec<Buffer>,
-    /// The input region last set, in logical px (the outer None: never set).
-    region: Option<Option<(i32, i32, i32, i32)>>,
-    configured: bool,
-    /// A frame callback is on its way: the next frame draws then.
-    frame_pending: bool,
-    /// The last frame callback's time (ms), while the pill moves.
-    last_time: Option<u32>,
+    s: Surface,
+}
+
+/// Which of the surfaces an event is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum On {
+    Island,
+    Bar,
+    Dock,
+    Menu,
 }
 
 struct Pointer {
@@ -257,9 +287,14 @@ impl App {
         self.start.elapsed().as_millis() as u64
     }
 
+    /// The config's own scale for the notch (`[island] scale`).
+    fn island_factor(&self) -> f32 {
+        self.island.config.island.scale.unwrap_or(1.0).clamp(0.5, 3.0)
+    }
+
     /// The scale the island draws at: the compositor's, times the config's own.
     fn draw_scale(&self, scale120: Scale120) -> f32 {
-        scale120 as f32 / 120.0 * self.island.config.island.scale.unwrap_or(1.0).clamp(0.5, 3.0)
+        scale120 as f32 / 120.0 * self.island_factor()
     }
 
     fn event(&mut self, e: AppEvent) {
@@ -366,6 +401,7 @@ impl App {
                 }
             }
             DeskMsg::Control(Control::Clear) => self.event(AppEvent::ClearNotes),
+            DeskMsg::TrayMenu(key, items) => self.open_menu(key, items),
             part => {
                 if let DeskMsg::Notes(notes) = &part {
                     // closed elsewhere (CloseNotification, the cap, replacement): their deadlines go with them
@@ -375,9 +411,15 @@ impl App {
                         }
                     }
                 }
-                // E: redraw the bar / dock on `.bar` / `.dock`; take `TrayMenu` above for the popup
-                if self.desk.apply(part).island {
+                let c = self.desk.apply(part);
+                if c.island {
                     self.publish();
+                }
+                if c.bar {
+                    self.draw_bar();
+                }
+                if c.dock {
+                    self.update_dock();
                 }
             }
         }
@@ -395,63 +437,65 @@ impl App {
         }
     }
 
-    /// Puts the surface on the configured output, else where it is, else on the first one; never on `gone`.
+    /// Puts the surfaces on the configured output, else where they are, else on the first one; never on `gone`.
     fn place(&mut self, gone: Option<&wl_output::WlOutput>) {
         let name = |o: &wl_output::WlOutput| self.outputs.info(o).and_then(|i| i.name);
         let all: Vec<_> = self.outputs.outputs().filter(|o| Some(o) != gone).collect();
         let configured = self.island.config.island.output.as_deref().and_then(|want| all.iter().find(|o| name(o).as_deref() == Some(want)));
-        let here = self.surface.as_ref().map(|s| &s.output).filter(|o| all.contains(o));
+        let here = self.output.as_ref().filter(|o| all.contains(o));
         let Some(output) = configured.or(here).or(all.first()).cloned() else {
             self.close();
             return;
         };
-        if self.surface.as_ref().is_some_and(|s| s.output == output) {
+        if self.output.as_ref() == Some(&output) {
             return;
         }
         self.close();
         let info = self.outputs.info(&output);
-        let qh = &self.qh;
-        let layer = self.layer_shell.create_layer_surface(qh, self.compositor.create_surface(qh), Layer::Top, Some("rusty-island"), Some(&output));
-        layer.set_anchor(Anchor::TOP);
-        layer.set_exclusive_zone(0);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_margin(self.island.config.island.top, 0, 0, 0);
-        let fractional =
-            self.fractional.as_ref().map(|(f, v)| (f.get_fractional_scale(layer.wl_surface(), qh, Own), v.get_viewport(layer.wl_surface(), qh, Own)));
         // until the compositor says better: the output's integer scale
         let scale120 = 120 * info.as_ref().map_or(1, |i| i.scale_factor.max(1)) as u32;
-        self.island.set_scale(self.draw_scale(scale120));
-        let map = Map::new(self.island.size(), scale120);
-        layer.set_size(map.logical.0, map.logical.1);
-        match &fractional {
-            Some((_, viewport)) => viewport.set_destination(map.logical.0 as i32, map.logical.1 as i32),
-            None => layer.wl_surface().set_buffer_scale((scale120 / 120) as i32),
+        // R1: niri stacks the layer surface made last on top of its layer, so the island comes after the bar (and
+        // every time the bar is made again, the island is too)
+        if self.island.config.bar.enabled {
+            self.open_bar(&output, scale120);
         }
-        layer.commit();
-        self.surface = Some(Surface {
-            layer,
-            output,
-            fractional,
-            scale120,
-            map,
-            buffers: Vec::new(),
-            region: None,
-            configured: false,
-            frame_pending: false,
-            last_time: None,
-        });
+        if self.island.config.dock.enabled {
+            self.open_dock(&output, scale120);
+        }
+        self.open_island(&output, scale120);
+        self.output = Some(output);
         self.desk.output = info.and_then(|i| i.name);
         self.publish();
     }
 
-    /// Takes the surface down (its output went away).
+    /// The island's layer surface on `output`. Over the bar it ignores the bar's exclusive zone and hangs from the
+    /// output's top edge.
+    fn open_island(&mut self, output: &wl_output::WlOutput, scale120: Scale120) {
+        let over_bar = self.island.config.bar.enabled;
+        let top = self.island.config.island.top;
+        self.island.set_scale(self.draw_scale(scale120));
+        let map = Map::new(self.island.size(), scale120);
+        let qh = &self.qh;
+        let layer = self.layer_shell.create_layer_surface(qh, self.compositor.create_surface(qh), Layer::Top, Some("rusty-island"), Some(output));
+        layer.set_anchor(Anchor::TOP);
+        layer.set_exclusive_zone(if over_bar { -1 } else { 0 });
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_margin(if over_bar { top.max(0) } else { top }, 0, 0, 0);
+        let mut s = Surface::new(layer.wl_surface(), self.fractional.as_ref(), scale120, qh);
+        s.fit(map);
+        layer.set_size(map.logical.0, map.logical.1);
+        layer.commit();
+        self.surface = Some(IslandSurface { layer, s });
+    }
+
+    /// Takes the surfaces down (their output went away), the menu first: it is the bar's popup.
     fn close(&mut self) {
-        if let Some(s) = self.surface.take()
-            && let Some((fractional, viewport)) = s.fractional
-        {
-            fractional.destroy();
-            viewport.destroy();
-        }
+        self.close_menu();
+        self.menu_ask = None;
+        self.surface = None;
+        self.dock = None;
+        self.bar = None;
+        self.output = None;
         self.island.set_pointer(None);
         if self.hovered {
             self.hovered = false;
@@ -459,11 +503,36 @@ impl App {
         }
     }
 
-    /// The compositor's scale for the surface changed.
+    /// Which of the surfaces `pick` takes.
+    fn find(&self, pick: impl Fn(&Surface) -> bool) -> Option<On> {
+        if self.surface.as_ref().is_some_and(|l| pick(&l.s)) {
+            Some(On::Island)
+        } else if self.bar.as_ref().is_some_and(|b| pick(&b.s)) {
+            Some(On::Bar)
+        } else if self.dock.as_ref().is_some_and(|d| pick(&d.s)) {
+            Some(On::Dock)
+        } else if self.menu.as_ref().is_some_and(|m| pick(&m.s)) {
+            Some(On::Menu)
+        } else {
+            None
+        }
+    }
+
+    /// The compositor's scale for surface `on` changed.
+    fn rescale_on(&mut self, on: On, scale120: Scale120) {
+        match on {
+            On::Island => self.rescale(scale120),
+            On::Bar => self.rescale_bar(scale120),
+            On::Dock => self.rescale_dock(scale120),
+            On::Menu => self.rescale_menu(scale120),
+        }
+    }
+
+    /// The compositor's scale for the island changed.
     fn rescale(&mut self, scale120: Scale120) {
-        let Some(s) = self.surface.as_mut().filter(|s| s.scale120 != scale120) else { return };
-        s.scale120 = scale120;
-        let configured = s.configured;
+        let Some(l) = self.surface.as_mut().filter(|l| l.s.scale120 != scale120) else { return };
+        l.s.scale120 = scale120;
+        let configured = l.s.configured;
         self.island.set_scale(self.draw_scale(scale120));
         if configured {
             self.draw(16.0);
@@ -472,7 +541,7 @@ impl App {
 
     /// Something changed: draw now, unless a frame callback is coming anyway.
     fn animate(&mut self) {
-        if self.surface.as_ref().is_some_and(|s| s.configured && !s.frame_pending) {
+        if self.surface.as_ref().is_some_and(|l| l.s.configured && !l.s.frame_pending) {
             self.draw(16.0);
         }
     }
@@ -485,61 +554,14 @@ impl App {
     /// Copies the frame into a buffer at the surface's scale and commits it, with the pill as the input region.
     /// `moving`: ask for the next frame.
     fn present(&mut self, moving: bool) {
-        let Some(s) = self.surface.as_mut().filter(|s| s.configured) else { return };
+        let Some(l) = self.surface.as_mut().filter(|l| l.s.configured) else { return };
         let (cw, ch) = self.island.size();
-        let map = Map::new((cw, ch), s.scale120);
-        let wl = s.layer.wl_surface();
-        if map != s.map {
-            if map.logical != s.map.logical {
-                s.layer.set_size(map.logical.0, map.logical.1);
-            }
-            match &s.fractional {
-                Some((_, viewport)) => viewport.set_destination(map.logical.0 as i32, map.logical.1 as i32),
-                None => wl.set_buffer_scale((s.scale120 / 120) as i32),
-            }
-            s.map = map;
+        let map = Map::new((cw, ch), l.s.scale120);
+        if l.s.fit(map) {
+            l.layer.set_size(map.logical.0, map.logical.1);
         }
-        let (bw, bh) = (map.buffer.0 as i32, map.buffer.1 as i32);
-        s.buffers.retain(|b| b.stride() == bw * 4 && b.height() == bh);
-        let free = s.buffers.iter().position(|b| b.canvas(&mut self.pool).is_some());
-        let buffer = match free {
-            Some(i) => &s.buffers[i],
-            None => match self.pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888) {
-                Ok((b, _)) => {
-                    if s.buffers.len() >= 2 {
-                        s.buffers.remove(0); // held by the compositor for long: it goes once released
-                    }
-                    s.buffers.push(b);
-                    &s.buffers[s.buffers.len() - 1]
-                }
-                Err(e) => {
-                    eprintln!("rusty-island: no buffer for a frame: {e}");
-                    return;
-                }
-            },
-        };
-        let Some(canvas) = buffer.canvas(&mut self.pool) else { return };
-        scale::blit(canvas, bw as usize, self.island.pixels(), cw as usize);
-        let region = self.island.pill_rect().map(|r| map.region(r));
-        if s.region != Some(region)
-            && let Ok(r) = Region::new(&self.compositor)
-        {
-            if let Some((x, y, w, h)) = region {
-                r.add(x, y, w, h);
-            }
-            wl.set_input_region(Some(r.wl_region()));
-            s.region = Some(region);
-        }
-        wl.damage_buffer(0, 0, bw, bh);
-        if moving {
-            wl.frame(&self.qh, FrameCallbackData(wl.clone()));
-        } else {
-            s.last_time = None;
-        }
-        s.frame_pending = moving;
-        if buffer.attach_to(wl).is_ok() {
-            s.layer.commit();
-        }
+        l.s.set_input(&self.compositor, self.island.pill_rect().map(|r| map.region(r)));
+        l.s.present(&mut self.pool, &self.qh, self.island.pixels(), cw as usize, moving);
     }
 
     /// The pointer is at `p` (buffer px) on the surface, or left it.
@@ -624,9 +646,9 @@ impl Dispatch2<XdgActivationTokenV1, App> for Token {
 impl Dispatch2<WpFractionalScaleV1, App> for Own {
     fn event(&self, app: &mut App, proxy: &WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &Connection, _: &QueueHandle<App>) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e
-            && app.surface.as_ref().and_then(|s| s.fractional.as_ref()).is_some_and(|(f, _)| f == proxy)
+            && let Some(on) = app.find(|s| s.scaled_by(proxy))
         {
-            app.rescale(scale);
+            app.rescale_on(on, scale);
         }
     }
 }
@@ -643,19 +665,23 @@ impl Dispatch2<WpViewport, App> for Own {
     fn event(&self, _: &mut App, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &Connection, _: &QueueHandle<App>) {}
 }
 
+impl Dispatch2<XdgPositioner, App> for Own {
+    fn event(&self, _: &mut App, _: &XdgPositioner, _: <XdgPositioner as Proxy>::Event, _: &Connection, _: &QueueHandle<App>) {}
+}
+
 impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, factor: i32) {
-        if self.surface.as_ref().is_some_and(|s| s.fractional.is_none() && s.layer.wl_surface() == surface) {
-            self.rescale(120 * factor.max(1) as u32);
+        if let Some(on) = self.find(|s| s.integer() && s.is(surface)) {
+            self.rescale_on(on, 120 * factor.max(1) as u32);
         }
     }
 
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: wl_output::Transform) {}
 
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, time: u32) {
-        let Some(s) = self.surface.as_mut().filter(|s| s.layer.wl_surface() == surface) else { return };
-        let dt = s.last_time.map_or(16.0, |t| time.wrapping_sub(t) as f32).min(50.0);
-        s.last_time = Some(time);
+        let Some(l) = self.surface.as_mut().filter(|l| l.s.is(surface)) else { return };
+        let dt = l.s.last_time.map_or(16.0, |t| time.wrapping_sub(t) as f32).min(50.0);
+        l.s.last_time = Some(time);
         self.draw(dt);
     }
 
@@ -684,16 +710,41 @@ impl OutputHandler for App {
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        if let Some(output) = self.surface.as_ref().filter(|s| s.layer.wl_surface() == layer.wl_surface()).map(|s| s.output.clone()) {
+        // R1: any of them made again means all of them, in order
+        if self.find(|s| s.is(layer.wl_surface())).is_some()
+            && let Some(output) = self.output.clone()
+        {
             self.close();
             self.place(Some(&output));
         }
     }
 
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
-        if let Some(s) = self.surface.as_mut().filter(|s| !s.configured && s.layer.wl_surface() == layer.wl_surface()) {
-            s.configured = true;
-            self.draw(16.0);
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, config: LayerSurfaceConfigure, _: u32) {
+        match self.find(|s| s.is(layer.wl_surface())) {
+            Some(On::Island) => {
+                if let Some(l) = self.surface.as_mut().filter(|l| !l.s.configured) {
+                    l.s.configured = true;
+                    self.draw(16.0);
+                }
+            }
+            Some(On::Bar) => self.bar_configured(config.new_size.0),
+            Some(On::Dock) => self.dock_configured(),
+            Some(On::Menu) | None => {}
+        }
+    }
+}
+
+impl PopupHandler for App {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, _: PopupConfigure) {
+        if let Some(m) = self.menu.as_mut().filter(|m| m.is(popup)) {
+            m.s.configured = true;
+            self.draw_menu();
+        }
+    }
+
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+        if self.menu.as_ref().is_some_and(|m| m.is(popup)) {
+            self.close_menu();
         }
     }
 }
@@ -724,6 +775,7 @@ impl SeatHandler for App {
             }
             p.wl.release();
             self.motion(None);
+            self.unhover();
         }
     }
 
@@ -733,35 +785,59 @@ impl SeatHandler for App {
 impl PointerHandler for App {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlPointer, events: &[PointerEvent]) {
         for e in events {
-            let Some(s) = self.surface.as_ref().filter(|s| s.layer.wl_surface() == &e.surface) else { continue };
-            let (x, y) = s.map.to_buffer(e.position.0, e.position.1);
+            let Some(on) = self.find(|s| s.is(&e.surface)) else { continue };
             match e.kind {
                 PointerEventKind::Enter { serial } => {
                     // the cursor the last window left is not ours to keep (an I-beam, a resize arrow)
                     if let Some(shape) = self.pointer.as_ref().and_then(|p| p.shape.as_ref()) {
                         shape.set_shape(serial, Shape::Default);
                     }
-                    self.motion(Some((x, y)));
                 }
-                PointerEventKind::Leave { .. } => self.motion(None),
-                PointerEventKind::Motion { .. } => self.motion(Some((x, y))),
-                PointerEventKind::Press { button: BTN_LEFT, serial, .. } => {
-                    if let Some(p) = &mut self.pointer {
-                        p.serial = serial;
+                PointerEventKind::Press { .. } if on != On::Menu => {
+                    // R2: a click anywhere else on ours closes the open menu, and does only that; a menu still on its
+                    // way is not wanted any more either
+                    self.menu_ask = None;
+                    if self.menu.is_some() {
+                        self.close_menu();
+                        continue;
                     }
-                    let e = self.island.click(x, y, self.now());
+                }
+                _ => {}
+            }
+            match on {
+                On::Island => self.island_pointer(e),
+                On::Bar => self.bar_pointer(e),
+                On::Dock => self.dock_pointer(e),
+                On::Menu => self.menu_pointer(e),
+            }
+        }
+    }
+}
+
+impl App {
+    /// A pointer event on the island.
+    fn island_pointer(&mut self, e: &PointerEvent) {
+        let Some(l) = self.surface.as_ref() else { return };
+        let (x, y) = l.s.map.to_buffer(e.position.0, e.position.1);
+        match e.kind {
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => self.motion(Some((x, y))),
+            PointerEventKind::Leave { .. } => self.motion(None),
+            PointerEventKind::Press { button: BTN_LEFT, serial, .. } => {
+                if let Some(p) = &mut self.pointer {
+                    p.serial = serial;
+                }
+                let e = self.island.click(x, y, self.now());
+                self.event(e);
+            }
+            PointerEventKind::Axis { vertical, .. } => {
+                let n = self.wheel.steps(&vertical);
+                for _ in 0..n.unsigned_abs() {
+                    let e = self.island.wheel(x, y, n < 0, self.now());
                     self.event(e);
                 }
-                PointerEventKind::Axis { vertical, .. } => {
-                    let n = self.wheel.steps(&vertical);
-                    for _ in 0..n.unsigned_abs() {
-                        let e = self.island.wheel(x, y, n < 0, self.now());
-                        self.event(e);
-                    }
-                }
-                // the right button waits for the control center (milestone 2)
-                PointerEventKind::Press { .. } | PointerEventKind::Release { .. } => {}
             }
+            // the right button waits for the control center (milestone 2)
+            PointerEventKind::Press { .. } | PointerEventKind::Release { .. } => {}
         }
     }
 }

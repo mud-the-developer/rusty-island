@@ -2,7 +2,10 @@
 
 use super::{desk::Control, fonts, mpris, niri, notify};
 use std::{
+    collections::HashMap,
     fs,
+    io::{Read, Write as _},
+    net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::Command as Process,
     time::{Duration, Instant},
@@ -12,12 +15,13 @@ use wayland_client::{
     globals::{GlobalListContents, registry_queue_init},
     protocol::{wl_output::WlOutput, wl_registry::WlRegistry},
 };
+use zbus::zvariant::{OwnedValue, Value};
 
 pub const USAGE: &str = "usage: rusty-island [--demo]
        rusty-island dismiss | clear          close the newest notification / all of them
        rusty-island install --user [--force] run at login (systemd) and be the notification server
        rusty-island uninstall --user         undo install
-       rusty-island doctor                   check the session";
+       rusty-island doctor                   check the session (and the bar's sources)";
 
 /// The first line of every file `install` writes: `install` replaces and `uninstall` removes only these.
 pub const MARKER: &str = "# Written by `rusty-island install --user`; `rusty-island uninstall --user` removes it.";
@@ -273,10 +277,10 @@ fn bus() -> Result<zbus::blocking::Connection, String> {
     zbus::blocking::Connection::session().map_err(|e| e.to_string())
 }
 
-/// The pid holding `name` on the session bus (None: nobody).
-fn holder(conn: &zbus::blocking::Connection) -> Result<Option<u32>, String> {
+/// The pid holding `name` on the session bus `conn` (None: nobody).
+fn holder(conn: &zbus::blocking::Connection, name: &str) -> Result<Option<u32>, String> {
     let dbus = zbus::blocking::fdo::DBusProxy::new(conn).map_err(|e| e.to_string())?;
-    let name = zbus::names::BusName::from_static_str(NAME).map_err(|e| e.to_string())?;
+    let name = zbus::names::BusName::try_from(name).map_err(|e| e.to_string())?;
     if !dbus.name_has_owner(name.clone()).map_err(|e| e.to_string())? {
         return Ok(None);
     }
@@ -396,7 +400,7 @@ fn owner_after_start() -> Result<String, String> {
     let main_pid = || systemctl(&["show", "-p", "MainPID", "--value", UNIT]).ok().and_then(|p| p.parse::<u32>().ok()).filter(|p| *p != 0);
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        let held = holder(&conn)?;
+        let held = holder(&conn, NAME)?;
         match (held, main_pid()) {
             (Some(pid), Some(main)) if pid == main => return Ok(format!("{NAME} is the island's (pid {pid})")),
             (Some(pid), _) if Instant::now() >= until => {
@@ -508,6 +512,7 @@ pub fn doctor() -> i32 {
         Ok(p) => d.say(Level::Ok, "music players", p.join(", ")),
         Err(e) => d.say(Level::Warn, "music players", e),
     }
+    check_bar(&mut d, config.as_ref());
     let (regular, _) = fonts::resolve(config.as_ref().and_then(|c| c.island.font.as_deref()));
     let found: Vec<String> = regular.iter().filter(|f| f.path.is_file()).map(|f| format!("{} #{}", f.path.display(), f.index)).collect();
     if found.is_empty() {
@@ -609,7 +614,7 @@ fn check_bus(d: &mut Doctor) {
     };
     d.say(Level::Ok, "session bus", std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_else(|_| "connected".into()));
     let owner = notify::owner();
-    match (owner, holder(&conn)) {
+    match (owner, holder(&conn, NAME)) {
         (Ok(Some(owner)), Ok(Some(pid))) => {
             let name = comm(pid);
             let level = if name == "rusty-island" { Level::Ok } else { Level::Warn };
@@ -625,6 +630,212 @@ fn check_bus(d: &mut Doctor) {
             d.say(level, "activation", format!("{}{}", p.display(), if mine { "" } else { " (not the island's: rusty-island install --user)" }));
         }
         None => d.say(Level::Warn, "activation", format!("no file names {NAME}: nothing starts on a notification")),
+    }
+}
+
+/// The bar's sources (with `[bar] enabled`): UPower, NetworkManager, pactl / wpctl, fcitx5, who owns the tray's
+/// watcher name, and the UE dashboard. A missing one only hides its item: warnings, never failures.
+fn check_bar(d: &mut Doctor, config: Option<&island_core::config::Config>) {
+    let defaults = island_core::config::Config::default();
+    let config = config.unwrap_or(&defaults);
+    if !config.bar.enabled {
+        d.say(Level::Ok, "bar", "off ([bar] enabled = false)");
+        return;
+    }
+    match zbus::blocking::connection::Builder::system().and_then(|b| b.method_timeout(Duration::from_secs(3)).build()) {
+        Ok(sys) => {
+            check_battery(d, &sys);
+            check_wifi(d, &sys);
+        }
+        Err(e) => d.say(Level::Warn, "system bus", format!("{e} (no battery or Wi-Fi item)")),
+    }
+    check_volume(d);
+    // the session bus's own failure is reported above
+    if let Ok(conn) = bus() {
+        check_fcitx(d, &conn);
+        check_watcher(d, &conn);
+    }
+    check_ue(d, &config.ue.url);
+}
+
+/// `GetAll` of `iface` on `dest` `path`.
+fn props(conn: &zbus::blocking::Connection, dest: &str, path: &str, iface: &str) -> Result<HashMap<String, OwnedValue>, String> {
+    conn.call_method(Some(dest), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &iface)
+        .and_then(|m| m.body().deserialize())
+        .map_err(|e| e.to_string())
+}
+
+/// Property `name` of `props`, out of its variants.
+fn prop<'a>(props: &'a HashMap<String, OwnedValue>, name: &str) -> Option<&'a Value<'static>> {
+    let mut v: &Value = props.get(name)?;
+    while let Value::Value(inner) = v {
+        v = inner;
+    }
+    Some(v)
+}
+
+fn check_battery(d: &mut Doctor, sys: &zbus::blocking::Connection) {
+    let p = match props(sys, "org.freedesktop.UPower", "/org/freedesktop/UPower/devices/DisplayDevice", "org.freedesktop.UPower.Device") {
+        Ok(p) => p,
+        Err(e) => return d.say(Level::Warn, "battery", format!("UPower: {e} (the item is hidden)")),
+    };
+    if !matches!(prop(&p, "IsPresent"), Some(Value::Bool(true))) {
+        return d.say(Level::Ok, "battery", "UPower: no battery (the item is hidden)");
+    }
+    let pct = match prop(&p, "Percentage") {
+        Some(Value::F64(f)) => *f,
+        _ => 0.0,
+    };
+    let state = match prop(&p, "State") {
+        Some(Value::U32(1)) => "charging",
+        Some(Value::U32(2)) => "discharging",
+        Some(Value::U32(3)) => "empty",
+        Some(Value::U32(4)) => "fully charged",
+        Some(Value::U32(5)) => "pending charge",
+        Some(Value::U32(6)) => "pending discharge",
+        _ => "state unknown",
+    };
+    d.say(Level::Ok, "battery", format!("UPower: {pct:.0} %, {state}"));
+}
+
+fn check_wifi(d: &mut Doctor, sys: &zbus::blocking::Connection) {
+    const NM: &str = "org.freedesktop.NetworkManager";
+    const PATH: &str = "/org/freedesktop/NetworkManager";
+    let version = match props(sys, NM, PATH, NM) {
+        Ok(p) => match prop(&p, "Version") {
+            Some(Value::Str(v)) => v.to_string(),
+            _ => "?".into(),
+        },
+        Err(e) => return d.say(Level::Warn, "Wi-Fi", format!("NetworkManager: {e} (the item is hidden)")),
+    };
+    let devices: Vec<zbus::zvariant::OwnedObjectPath> =
+        sys.call_method(Some(NM), PATH, Some(NM), "GetDevices", &()).and_then(|m| m.body().deserialize()).unwrap_or_default();
+    // R9: the Wi-Fi device (DeviceType 2) and its access point, whatever the primary connection is
+    let wifi = devices
+        .iter()
+        .find(|dev| props(sys, NM, dev.as_str(), "org.freedesktop.NetworkManager.Device").is_ok_and(|p| matches!(prop(&p, "DeviceType"), Some(Value::U32(2)))));
+    let link = match wifi {
+        None => "no Wi-Fi device (the item is hidden)".to_owned(),
+        Some(dev) => {
+            let ap = props(sys, NM, dev.as_str(), "org.freedesktop.NetworkManager.Device.Wireless").ok().and_then(|p| match prop(&p, "ActiveAccessPoint") {
+                Some(Value::ObjectPath(ap)) if ap.as_str() != "/" => Some(ap.to_string()),
+                _ => None,
+            });
+            match ap.map(|ap| props(sys, NM, &ap, "org.freedesktop.NetworkManager.AccessPoint")) {
+                None => "offline (no access point)".to_owned(),
+                Some(Err(e)) => format!("the access point: {e}"),
+                Some(Ok(p)) => {
+                    let ssid: Vec<u8> = match prop(&p, "Ssid") {
+                        Some(Value::Array(a)) => a.inner().iter().filter_map(|b| if let Value::U8(b) = b { Some(*b) } else { None }).collect(),
+                        _ => Vec::new(),
+                    };
+                    let strength = match prop(&p, "Strength") {
+                        Some(Value::U8(s)) => *s,
+                        _ => 0,
+                    };
+                    format!("{} at {strength} %", String::from_utf8_lossy(&ssid))
+                }
+            }
+        }
+    };
+    d.say(Level::Ok, "Wi-Fi", format!("NetworkManager {version}: {link}"));
+}
+
+fn check_volume(d: &mut Doctor) {
+    let run = |cmd: &str, args: &[&str]| -> Result<String, String> {
+        let o = Process::new(cmd).args(args).env("LC_ALL", "C").output().map_err(|e| format!("{cmd}: {e}"))?;
+        if o.status.success() {
+            Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        } else {
+            Err(format!("{cmd} {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim()))
+        }
+    };
+    let server = run("pactl", &["info"]).map(|i| i.lines().find_map(|l| l.strip_prefix("Server Name: ")).unwrap_or("?").to_owned());
+    let volume = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]);
+    match (server, volume) {
+        (Ok(server), Ok(volume)) => d.say(Level::Ok, "volume", format!("{volume} (pactl: {server})")),
+        (Err(e), _) | (_, Err(e)) => d.say(Level::Warn, "volume", format!("{e} (the item is hidden; pipewire-pulse and wireplumber give pactl and wpctl)")),
+    }
+}
+
+fn check_fcitx(d: &mut Doctor, conn: &zbus::blocking::Connection) {
+    let im = conn
+        .call_method(Some("org.fcitx.Fcitx5"), "/controller", Some("org.fcitx.Fcitx.Controller1"), "CurrentInputMethod", &())
+        .and_then(|m| m.body().deserialize::<String>());
+    match im {
+        Ok(im) => d.say(Level::Ok, "fcitx5", format!("{im} (the bar shows {})", if im == "hangul" { "한" } else { "EN" })),
+        Err(e) => d.say(Level::Warn, "fcitx5", format!("{e} (the 한/EN item is hidden)")),
+    }
+}
+
+fn check_watcher(d: &mut Doctor, conn: &zbus::blocking::Connection) {
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    match holder(conn, WATCHER) {
+        Ok(None) => d.say(Level::Ok, "tray", format!("nobody owns {WATCHER}: the island takes it when it starts")),
+        Ok(Some(pid)) => {
+            let who = comm(pid);
+            let items = props(conn, WATCHER, "/StatusNotifierWatcher", WATCHER).ok().and_then(|p| match prop(&p, "RegisteredStatusNotifierItems") {
+                Some(Value::Array(a)) => Some(format!(", {} items", a.len())),
+                _ => None,
+            });
+            let items = items.unwrap_or_default();
+            if who == "rusty-island" {
+                d.say(Level::Ok, "tray", format!("{WATCHER}: rusty-island (pid {pid}){items}"));
+            } else {
+                d.say(Level::Warn, "tray", format!("{WATCHER} is {who}'s (pid {pid}){items}: the island shows no tray"));
+            }
+        }
+        Err(e) => d.say(Level::Warn, "tray", e),
+    }
+}
+
+/// The most of a `/data` reply the bar's reader takes, as here.
+const UE_CAP: u64 = 256 * 1024;
+
+fn check_ue(d: &mut Doctor, url: &str) {
+    if url.is_empty() {
+        return d.say(Level::Ok, "UE dashboard", "off ([ue] url is empty)");
+    }
+    match ue_fetch(url).and_then(|reply| ue_status(&reply).map(|s| (s, reply.len()))) {
+        Ok((None, n)) => d.say(Level::Ok, "UE dashboard", format!("{url}: idle, status empty (the item is hidden); {n} bytes")),
+        Ok((Some(fields), n)) => d.say(Level::Ok, "UE dashboard", format!("{url}: {fields} status fields; {n} bytes of {} KiB", UE_CAP / 1024)),
+        Err(e) => d.say(Level::Warn, "UE dashboard", format!("{url}: {e} (the item is hidden)")),
+    }
+}
+
+/// The whole HTTP/1.1 reply to `GET <url>/data` (1 s timeouts, at most [`UE_CAP`]).
+fn ue_fetch(url: &str) -> Result<Vec<u8>, String> {
+    let rest = url.strip_prefix("http://").ok_or("only http:// URLs")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.trim_end_matches('/');
+    let target = if host.contains(':') { host.to_owned() } else { format!("{host}:80") };
+    let addr = target.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
+    let wait = Some(Duration::from_secs(1));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(wait).and_then(|()| s.set_write_timeout(wait)).map_err(|e| e.to_string())?;
+    let path = if path.is_empty() { String::new() } else { format!("/{path}") };
+    s.write_all(format!("GET {path}/data HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut reply = Vec::new();
+    s.take(UE_CAP + 1).read_to_end(&mut reply).map_err(|e| e.to_string())?;
+    if reply.len() as u64 > UE_CAP {
+        return Err(format!("/data is over {} KiB", UE_CAP / 1024));
+    }
+    Ok(reply)
+}
+
+/// The dashboard's `status` in an HTTP reply to `GET /data`: None when it is empty (no log collection runs), else
+/// how many fields it has.
+fn ue_status(reply: &[u8]) -> Result<Option<usize>, String> {
+    let split = reply.windows(4).position(|w| w == b"\r\n\r\n").ok_or("not an HTTP reply")?;
+    let head = String::from_utf8_lossy(&reply[..split]);
+    let status = head.lines().next().unwrap_or_default();
+    if status.split(' ').nth(1) != Some("200") {
+        return Err(format!("answered {status:?}"));
+    }
+    let data: serde_json::Value = serde_json::from_slice(&reply[split + 4..]).map_err(|e| format!("/data is not JSON: {e}"))?;
+    match data.get("status") {
+        Some(serde_json::Value::Object(m)) => Ok((!m.is_empty()).then_some(m.len())),
+        _ => Err("/data has no status object".into()),
     }
 }
 
@@ -743,5 +954,16 @@ mod tests {
         assert_eq!(active_activation(&dirs[2..], NAME), Some(system.join("fr.emersion.mako.service")));
         assert_eq!(active_activation(&dirs, "org.example.Gone"), None);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_ue_status_is_read_from_the_reply() {
+        let reply = |body: &str| format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}").into_bytes();
+        assert_eq!(ue_status(&reply(r#"{"devices":[],"status":{}}"#)), Ok(None), "idle");
+        let active = r#"{"status":{"rndis":"up","attached_core":"core-a","core_ping":true,"rsrp_dbm":-91.5,"sinr_db":12}}"#;
+        assert_eq!(ue_status(&reply(active)), Ok(Some(5)));
+        assert!(ue_status(b"HTTP/1.1 404 Not Found\r\n\r\n{}").is_err());
+        assert!(ue_status(&reply("{\"status\":")).is_err(), "cut short");
+        assert!(ue_status(&reply("{}")).is_err(), "no status");
     }
 }
