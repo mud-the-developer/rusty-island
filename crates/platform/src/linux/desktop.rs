@@ -32,7 +32,8 @@ pub fn data_dirs() -> Vec<PathBuf> {
 pub fn entry(id: &str) -> Option<Arc<Entry>> {
     static CACHE: Mutex<Option<HashMap<String, Option<Arc<Entry>>>>> = Mutex::new(None);
     let id = id.trim().trim_end_matches(".desktop");
-    if id.is_empty() || id.contains('/') {
+    // a desktop id is a file name (NAME_MAX), and the cache keeps it
+    if id.is_empty() || id.len() > 255 || id.contains('/') {
         return None;
     }
     if let Some(hit) = CACHE.lock().ok()?.as_ref().and_then(|c| c.get(id).cloned()) {
@@ -110,6 +111,13 @@ mod tests {
         );
         assert_eq!(e, Entry { name: Some("Firefox".into()), icon: Some("firefox".into()) });
         assert_eq!(parse("Name=Loose\n[Other]\nName=x\n"), Entry::default());
+    }
+
+    #[test]
+    fn ids_that_are_no_file_name_are_not_looked_up() {
+        assert_eq!(entry(&"x".repeat(256)), None);
+        assert_eq!(entry("../applications/kitty"), None);
+        assert_eq!(entry(""), None);
     }
 
     #[test]

@@ -3,8 +3,11 @@
 use island_core::Icon;
 use island_draw::{IntSize, Pixmap, shrink};
 use std::{
+    fs::{File, Metadata},
+    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::UNIX_EPOCH,
 };
 
 /// Notification pictures are drawn at most this big (px).
@@ -15,6 +18,8 @@ pub const COVER: u32 = 256;
 const MAX_SIDE: u32 = 4096;
 /// Nor are larger files read.
 const MAX_FILE: u64 = 16 << 20;
+/// Nor are longer names or paths looked up (PATH_MAX).
+const MAX_SPEC: usize = 4096;
 /// How many pictures the cache keeps.
 const CACHED: usize = 32;
 
@@ -46,18 +51,24 @@ pub fn from_image_data(d: &ImageData, max: u32) -> Option<Icon> {
 #[must_use]
 pub fn lookup(spec: &str, max: u32) -> Option<Icon> {
     let spec = spec.trim();
-    if spec.is_empty() {
+    if spec.is_empty() || spec.len() > MAX_SPEC {
         return None;
     }
-    cached(&format!("{max}:{spec}"), || {
-        let path = match file_path(spec) {
-            Some(p) => p,
-            None if spec.starts_with('/') => PathBuf::from(spec),
-            None if spec.contains('/') => return None,
-            None => theme(&super::desktop::data_dirs(), spec)?,
-        };
-        load(&path, max)
-    })
+    let path = match file_path(spec) {
+        Some(p) => Some(p),
+        None if spec.starts_with('/') => Some(PathBuf::from(spec)),
+        None if spec.contains('/') => return None,
+        None => None,
+    };
+    match path {
+        // a file is known by its path, time and size: one written again is a new picture
+        Some(p) => {
+            let m = regular(&p)?;
+            let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            cached(&format!("{max}:{spec}:{mtime}:{}", m.len()), || load(&p, max))
+        }
+        None => cached(&format!("{max}:{spec}"), || load(&theme(&super::desktop::data_dirs(), spec)?, max)),
+    }
 }
 
 /// A cover from a `file://` URL, at most [`COVER`] px. Not cached here: the MPRIS reader keeps the one it shows.
@@ -103,12 +114,17 @@ pub fn theme(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
         .or_else(|| Some(Path::new("/usr/share/pixmaps").join(&file)).filter(|p| p.is_file()))
 }
 
+/// The file's metadata when it is a regular file of at most [`MAX_FILE`]: never a device, a FIFO or a directory.
+fn regular(path: &Path) -> Option<Metadata> {
+    let m = std::fs::metadata(path).ok()?;
+    (m.is_file() && m.len() <= MAX_FILE).then_some(m)
+}
+
 /// A PNG or JPEG file, its size checked from the header before decoding, at most `max` px.
 fn load(path: &Path, max: u32) -> Option<Icon> {
-    if std::fs::metadata(path).ok()?.len() > MAX_FILE {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    regular(path)?;
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(MAX_FILE).read_to_end(&mut bytes).ok()?;
     let pm = decode(&bytes)?;
     let pm = shrink(pm, max);
     Some(Icon { w: pm.width(), h: pm.height(), rgba: pm.data().into() })
@@ -313,6 +329,45 @@ mod tests {
         let dirs = vec![a.clone(), b.clone()];
         assert_eq!(theme(&dirs, "app"), Some(b.join("icons/hicolor/48x48/apps/app.png")), "48 beats 32 wherever it is");
         assert_eq!(theme(&dirs, "ri-no-such-icon"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_regular_files_of_bounded_size_are_read() {
+        assert!(load(Path::new("/dev/zero"), NOTE).is_none(), "a device is never read");
+        assert!(lookup("file:///dev/zero", NOTE).is_none());
+        assert!(load(&std::env::temp_dir(), NOTE).is_none(), "nor a directory");
+        let root = std::env::temp_dir().join(format!("ri-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let fifo = root.join("f.png");
+        // opening a FIFO would block for ever: it must not even be opened
+        if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            assert!(load(&fifo, NOTE).is_none());
+            assert!(lookup(fifo.to_str().unwrap(), NOTE).is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(lookup(&format!("/{}", "a".repeat(MAX_SPEC)), NOTE).is_none(), "a path past PATH_MAX");
+        assert!(lookup(&"a".repeat(MAX_SPEC + 1), NOTE).is_none(), "a theme name past it");
+    }
+
+    #[test]
+    fn a_file_written_again_is_a_new_picture() {
+        let root = std::env::temp_dir().join(format!("ri-rewrite-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("shot.png");
+        let save = |w: u32, c: island_draw::Color| {
+            let mut p = Pixmap::new(w, 10).unwrap();
+            p.fill(c);
+            p.save_png(&path).unwrap();
+        };
+        save(10, island_draw::Color::from_rgba8(255, 0, 0, 255));
+        let a = lookup(path.to_str().unwrap(), NOTE).unwrap();
+        assert_eq!(a, lookup(path.to_str().unwrap(), NOTE).unwrap(), "the same file is one Icon");
+        save(20, island_draw::Color::from_rgba8(0, 0, 255, 255));
+        let b = lookup(&format!("file://{}", path.display()), NOTE).unwrap();
+        let c = lookup(path.to_str().unwrap(), NOTE).unwrap();
+        assert_eq!(((b.w, b.h), (c.w, c.h)), ((20, 10), (20, 10)));
+        assert_ne!(a, c);
         std::fs::remove_dir_all(root).unwrap();
     }
 

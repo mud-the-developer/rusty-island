@@ -5,18 +5,22 @@ use island_core::{Icon, Note};
 
 /// The most notifications the store keeps; past it the oldest close (reason [`Reason::Expired`]).
 pub const CAP: usize = 200;
-/// Summaries and bodies are cut at this many characters, so a chatty app cannot grow the store without bound.
+/// Summaries, bodies and app names are cut at this many characters, so a chatty app cannot grow the store without
+/// bound.
 const TITLE_CHARS: usize = 200;
 const BODY_CHARS: usize = 1000;
+const APP_CHARS: usize = 100;
+/// Of a body's markup, only this many bytes are read: enough for [`BODY_CHARS`] characters of text in tags.
+const MARKUP_BYTES: usize = BODY_CHARS * 8;
 /// How early a deadline may be met: the main thread's timer and the store's clock tick apart.
 const SLACK_MS: u64 = 250;
 
-/// A `Notify` call, its picture already decoded and its app named.
+/// A `Notify` call, its picture already decoded, its app named and its text finished ([`app`], [`title`], [`body`]).
 #[derive(Debug, Clone, Default)]
 pub struct Incoming {
     pub app: String,
-    pub summary: String,
-    /// The body as sent, with markup.
+    pub title: String,
+    /// Plain text, markup stripped.
     pub body: String,
     pub icon: Option<Icon>,
     pub desktop_entry: Option<String>,
@@ -72,8 +76,7 @@ impl Store {
             None => self.next_id(),
         };
         let expire_after_ms = (n.expire_timeout > 0 && !n.critical).then_some(n.expire_timeout as u64);
-        let note =
-            Note { id: u64::from(id), app: n.app, title: clip(n.summary.trim(), TITLE_CHARS), body: clip(&plain(&n.body), BODY_CHARS), at: n.at, icon: n.icon };
+        let note = Note { id: u64::from(id), app: n.app, title: n.title, body: n.body, at: n.at, icon: n.icon };
         self.entries.insert(
             0,
             Entry {
@@ -121,6 +124,24 @@ impl Store {
     }
 }
 
+/// An app name as the island keeps it: cut to [`APP_CHARS`].
+#[must_use]
+pub fn app(name: &str) -> String {
+    clip(name.trim(), APP_CHARS)
+}
+
+/// A summary as the island keeps it: cut to [`TITLE_CHARS`].
+#[must_use]
+pub fn title(summary: &str) -> String {
+    clip(summary.trim(), TITLE_CHARS)
+}
+
+/// A body as the island keeps it: its first [`MARKUP_BYTES`] as plain text, cut to [`BODY_CHARS`].
+#[must_use]
+pub fn body(markup: &str) -> String {
+    clip(&plain(&markup[..markup.floor_char_boundary(MARKUP_BYTES)]), BODY_CHARS)
+}
+
 /// `s` cut to `max` characters, with an ellipsis when cut.
 fn clip(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
@@ -130,15 +151,17 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// A body in the spec's markup as plain text: tags dropped (a line break becomes a space), entities decoded,
-/// whitespace collapsed. A `<` that opens no tag stays.
+/// whitespace collapsed. A `<` that opens no tag stays. Linear in the length.
 #[must_use]
 pub fn plain(markup: &str) -> String {
     let mut out = String::with_capacity(markup.len());
     let mut rest = markup;
+    // once no `>` is left, no `<` opens a tag any more
+    let mut closed = true;
     while let Some(c) = rest.chars().next() {
-        match c {
-            '<' if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') && rest.contains('>') => {
-                let end = rest.find('>').unwrap_or(rest.len() - 1);
+        let tag = (c == '<' && closed && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!')).then(|| rest.find('>'));
+        match (c, tag) {
+            ('<', Some(Some(end))) => {
                 let tag = rest[1..end].trim_start_matches('/').trim_end_matches('/').trim();
                 let name = tag.split(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_lowercase();
                 if matches!(name.as_str(), "br" | "p" | "div" | "li") {
@@ -146,7 +169,7 @@ pub fn plain(markup: &str) -> String {
                 }
                 rest = &rest[end + 1..];
             }
-            '&' => match entity(rest) {
+            ('&', _) => match entity(rest) {
                 Some((ch, len)) => {
                     out.push(ch);
                     rest = &rest[len..];
@@ -157,6 +180,7 @@ pub fn plain(markup: &str) -> String {
                 }
             },
             _ => {
+                closed &= tag != Some(None);
                 out.push(c);
                 rest = &rest[c.len_utf8()..];
             }
@@ -167,7 +191,7 @@ pub fn plain(markup: &str) -> String {
 
 /// The entity at the start of `s` (`&amp;`, `&#38;`, `&#x26;` …): its character and length.
 fn entity(s: &str) -> Option<(char, usize)> {
-    let end = s[..s.len().min(12)].find(';')?;
+    let end = s.bytes().take(12).position(|b| b == b';')?;
     let name = &s[1..end];
     let ch = match name {
         "amp" => '&',
@@ -192,8 +216,8 @@ fn entity(s: &str) -> Option<(char, usize)> {
 mod tests {
     use super::*;
 
-    fn n(summary: &str) -> Incoming {
-        Incoming { app: "app".into(), summary: summary.into(), ..Incoming::default() }
+    fn n(title: &str) -> Incoming {
+        Incoming { app: "app".into(), title: title.into(), ..Incoming::default() }
     }
 
     fn ids(s: &Store) -> Vec<u64> {
@@ -282,15 +306,40 @@ mod tests {
     }
 
     #[test]
-    fn hints_ride_along_and_text_is_cleaned_and_cut() {
+    fn hints_ride_along() {
         let mut s = Store::default();
-        let body = "x".repeat(5_000);
-        let id = s.notify(0, Incoming { desktop_entry: Some("firefox".into()), default_action: true, body, summary: "  hi  ".into(), at: 42, ..n("") }, 0).id;
+        let id = s.notify(0, Incoming { desktop_entry: Some("firefox".into()), default_action: true, at: 42, ..n("hi") }, 0).id;
         let e = s.get(id).unwrap();
-        assert_eq!((e.desktop_entry.as_deref(), e.default_action, e.note.at), (Some("firefox"), true, 42));
-        assert_eq!(e.note.title, "hi");
-        assert_eq!(e.note.body.chars().count(), BODY_CHARS + 1);
-        assert!(e.note.body.ends_with('…'));
+        assert_eq!((e.desktop_entry.as_deref(), e.default_action, e.note.at, e.note.title.as_str()), (Some("firefox"), true, 42, "hi"));
+    }
+
+    #[test]
+    fn text_is_cleaned_and_cut() {
+        assert_eq!(title("  hi  "), "hi");
+        assert_eq!(title(&"t".repeat(500)).chars().count(), TITLE_CHARS + 1);
+        let long = app(&"앱".repeat(1_000));
+        assert_eq!(long.chars().count(), APP_CHARS + 1);
+        assert!(long.ends_with('…'));
+        let b = body(&"x".repeat(5_000));
+        assert_eq!(b.chars().count(), BODY_CHARS + 1);
+        assert!(b.ends_with('…'));
+        assert_eq!(body("<b>a</b> &amp; b"), "a & b");
+        // the markup is cut on a character boundary before it is read
+        let b = body(&"가".repeat(MARKUP_BYTES));
+        assert_eq!(b.chars().count(), BODY_CHARS + 1);
+    }
+
+    #[test]
+    fn huge_bodies_of_unclosed_tags_are_read_in_linear_time() {
+        // 1 MB of `<a` with no `>`: rescanning for `>` at each `<` took ~19 s in release; linear is milliseconds
+        let markup = "<a".repeat(500_000);
+        let t = std::time::Instant::now();
+        assert_eq!(plain(&markup).len(), markup.len());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        let markup = "<a".repeat(5_000_000);
+        let t = std::time::Instant::now();
+        assert_eq!(body(&markup).chars().count(), BODY_CHARS + 1);
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "only the first bytes are read: {:?}", t.elapsed());
     }
 
     #[test]
@@ -306,5 +355,8 @@ mod tests {
         assert_eq!(plain("  many\n\n lines\t here  "), "many lines here");
         assert_eq!(plain("<img src=\"x.png\" alt=\"pic\"/>한글"), "한글");
         assert_eq!(plain("&"), "&");
+        assert_eq!(plain("&amp;한글한글"), "&한글한글", "an entity scan never cuts a character");
+        assert_eq!(plain("&한글한글한글; &😀😀😀; &#x1F600;😀"), "&한글한글한글; &😀😀😀; 😀😀");
+        assert_eq!(plain("<b>x</b> <a <b"), "x <a <b", "after the last `>` every `<` is text");
     }
 }
