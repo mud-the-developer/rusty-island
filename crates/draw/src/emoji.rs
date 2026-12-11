@@ -101,6 +101,15 @@ pub(crate) fn color_advance(c: char, px: f32) -> Option<f32> {
     Some(f.font.as_scaled(PxScale::from(px)).h_advance(g))
 }
 
+/// Drops the cached rasters (the launcher's emoji column fills the cache; its owner calls this when it closes).
+pub fn clear_emoji_cache() {
+    if let Ok(mut face) = FACE.lock()
+        && let Some(f) = face.as_mut()
+    {
+        f.cache = HashMap::new();
+    }
+}
+
 fn map(spec: &FontSpec) -> Option<FontRef<'static>> {
     let (first, bytes) = match FILE.get() {
         Some(f) => f,

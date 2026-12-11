@@ -9,10 +9,14 @@
 use super::{
     control::{CenterMsg, Note, get_all, installed, set_prop, short, val_bool, val_path, val_paths, val_ssid, val_u8, val_u32},
     desk::DeskMsg,
+    prompt::Secret,
 };
 use island_core::control::{Join, Link, Network, Radio, RawAp, Wifi, device_link, networks};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use zbus::{
     MatchRule,
     blocking::{Connection, MessageIterator},
@@ -34,6 +38,9 @@ const TYPE_WIFI: u32 = 2;
 /// `NM_ACTIVE_CONNECTION_STATE_ACTIVATED` / `_DEACTIVATED`.
 const ACTIVATED: u32 = 2;
 const DEACTIVATED: u32 = 4;
+/// How long a join may take to come up before it counts as failed, and how often its state is read meanwhile.
+const JOIN_DEADLINE: Duration = Duration::from_secs(90);
+const JOIN_POLL: Duration = Duration::from_millis(500);
 
 /// Starts the `wifi` reader of open panel `epoch` on `conn` (the panel's own connection: closing it ends the reader).
 pub(super) fn follow(conn: Connection, tx: Sender<DeskMsg>, epoch: u64) {
@@ -247,7 +254,7 @@ pub(super) fn set_radio(sys: Option<Connection>, on: bool) {
 /// Joins `n` on `device` as `how` says (a saved connection, or a new one, with `psk` for a personal network), off
 /// the main thread, and follows the activation to its end: the outcome comes back as [`CenterMsg::Joined`]. A
 /// connection added here that does not come up (a wrong password) is deleted again, so it is not kept as saved.
-pub(super) fn join(sys: Option<Connection>, device: String, n: Network, how: Join, psk: Option<String>, tx: Sender<DeskMsg>) {
+pub(super) fn join(sys: Option<Connection>, device: String, n: Network, how: Join, psk: Option<Secret>, tx: Sender<DeskMsg>) {
     let Some(sys) = sys else { return };
     short("wifi-join", move || {
         let ssid = n.ssid.clone();
@@ -256,7 +263,8 @@ pub(super) fn join(sys: Option<Connection>, device: String, n: Network, how: Joi
     });
 }
 
-fn activate(sys: &Connection, device: &str, n: &Network, how: Join, psk: Option<String>) -> Result<(), String> {
+/// `psk` is overwritten when it drops, once the settings carrying it went out (they borrow it: no copy).
+fn activate(sys: &Connection, device: &str, n: &Network, how: Join, psk: Option<Secret>) -> Result<(), String> {
     let path = |p: &str| ObjectPath::try_from(p.to_string()).map_err(|e| e.to_string());
     let (dev, ap) = (path(device)?, path(&n.ap)?);
     let (active, added) = match (how, &n.saved) {
@@ -282,40 +290,31 @@ fn activate(sys: &Connection, device: &str, n: &Network, how: Join, psk: Option<
         }
         _ => return Err("not joinable from here".into()),
     };
-    let ok = came_up(sys, active.as_str()).map_err(|e| e.to_string())?;
-    if ok {
-        return Ok(());
+    // the settings went out: wipe the password now rather than after the wait
+    drop(psk);
+    if !came_up(sys, active.as_str()) {
+        if let Some(conn) = added {
+            let _ = sys.call_method(Some(NAME), conn.as_str(), Some(CONNECTION), "Delete", &());
+        }
+        return Err("the network did not come up".into());
     }
-    if let Some(conn) = added {
-        let _ = sys.call_method(Some(NAME), conn.as_str(), Some(CONNECTION), "Delete", &());
-    }
-    Err("the network did not come up".into())
+    Ok(())
 }
 
-/// Whether the active connection at `path` reaches `ACTIVATED` before `DEACTIVATED` (it goes away when deactivated).
-fn came_up(sys: &Connection, path: &str) -> zbus::Result<bool> {
-    let rule = MatchRule::builder().msg_type(MsgType::Signal).sender(NAME)?.path(path)?.interface(ACTIVE)?.member("StateChanged")?.build();
-    let signals = MessageIterator::for_match_rule(rule, sys, Some(16))?;
-    let state = |s: u32| match s {
-        ACTIVATED => Some(true),
-        DEACTIVATED => Some(false),
-        _ => None,
-    };
-    match get_all(sys, NAME, path, ACTIVE) {
-        Some(p) => {
-            if let Some(done) = p.get("State").and_then(|v| val_u32(v)).and_then(state) {
-                return Ok(done);
-            }
-        }
-        None => return Ok(false),
-    }
-    for m in signals {
-        let Ok((s, _reason)) = m?.body().deserialize::<(u32, u32)>() else { continue };
-        if let Some(done) = state(s) {
-            return Ok(done);
+/// Whether the active connection at `path` reaches `ACTIVATED` within [`JOIN_DEADLINE`]: its state is read every
+/// [`JOIN_POLL`] while the join lasts (a wait on its signals could hang for good if NetworkManager restarts).
+/// `DEACTIVATED`, gone (a deactivated connection goes away), unreadable or out of time: false.
+fn came_up(sys: &Connection, path: &str) -> bool {
+    let deadline = Instant::now() + JOIN_DEADLINE;
+    loop {
+        let Some(p) = get_all(sys, NAME, path, ACTIVE) else { return false };
+        match p.get("State").and_then(|v| val_u32(v)) {
+            Some(ACTIVATED) => return true,
+            Some(DEACTIVATED) => return false,
+            _ if Instant::now() >= deadline => return false,
+            _ => std::thread::sleep(JOIN_POLL),
         }
     }
-    Ok(false)
 }
 
 /// Opens the network settings: `nm-connection-editor` if installed, else `nmtui` in kitty (through niri).

@@ -8,7 +8,7 @@
 //!
 //! The timed activities form a queue: the one on top uses up its time, the ones below it wait (a charging animation
 //! resumes after a volume OSD), and none waits longer than [`SLACK_MS`] past its own length, so nothing stale shows.
-//! Hovering a notch with no notifications expands the 5G view while a log is collected.
+//! Hovering a notch with no notifications and no player expands the 5G view while a log is collected.
 //!
 //! Frozen for the other slices: the names and signatures of the pub items below (their bodies and private fields are
 //! W1's). The platform side feeds [`Activities`] through `linux/activity.rs`; the island (`island_platform::Island`)
@@ -178,14 +178,14 @@ impl Ring {
             return;
         }
         let newest = self.pts.back().map_or(t, |p| p.0.max(t));
-        if t + WINDOW_S <= newest {
+        if t.saturating_add(WINDOW_S) <= newest {
             return;
         }
         match self.pts.binary_search_by_key(&t, |p| p.0) {
             Ok(i) => self.pts[i].1 = v,
             Err(i) => self.pts.insert(i, (t, v)),
         }
-        while self.pts.front().is_some_and(|p| p.0 + WINDOW_S <= newest) {
+        while self.pts.front().is_some_and(|p| p.0.saturating_add(WINDOW_S) <= newest) {
             self.pts.pop_front();
         }
     }
@@ -462,8 +462,8 @@ impl Activities {
             return None;
         }
         if st.hovered {
-            // the user's own view wins; with no notifications to list, the hover opens the 5G view
-            return (st.notes.is_empty() && self.live.running).then_some(Activity::Ue { expanded: true });
+            // the user's own view wins; with no notifications to list and no player, the hover opens the 5G view
+            return (st.notes.is_empty() && st.media.is_none() && self.live.running).then_some(Activity::Ue { expanded: true });
         }
         if let Some(e) = self.queue.first() {
             return Some(e.a.clone());
@@ -477,10 +477,10 @@ impl Activities {
         !self.queue.is_empty()
     }
 
-    /// Something shown moves on its own (the charging animation): the caller keeps asking for frames.
+    /// What is shown over `st` moves on its own (the charging animation): the caller keeps asking for frames.
     #[must_use]
-    pub fn animating(&self) -> bool {
-        self.queue.first().is_some_and(|e| matches!(e.a, Activity::Charging { .. }))
+    pub fn animating(&self, st: &AppState) -> bool {
+        matches!(self.shown(st), Some(Activity::Charging { .. }))
     }
 
     /// The dots beside the notch.
@@ -623,7 +623,7 @@ fn window(pts: &Points) -> Vec<(u64, f32)> {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "log seconds: positive, far below u64::MAX")]
     let all = pts.iter().filter_map(|&(t, v)| Some((t.is_finite().then_some(t)?.max(0.0) as u64, v.filter(|v| v.is_finite())? as f32)));
     let newest = all.clone().map(|p| p.0).max().unwrap_or(0);
-    all.filter(|p| p.0 + WINDOW_S > newest).collect()
+    all.filter(|p| p.0.saturating_add(WINDOW_S) > newest).collect()
 }
 
 /// `fields.cause_5gmm` (a number) as "#7 5GS services not allowed".
@@ -744,12 +744,12 @@ mod tests {
         let st = AppState::default();
         let mut a = on();
         a.push(Activity::Charging { pct: 40 }, 0);
-        assert!(a.animating());
+        assert!(a.animating(&st));
         a.tick(1_000);
         a.push(Activity::Ime(Ime::Latin), 1_000);
         a.push(Activity::Osd(Osd::Volume { pct: 10, muted: true }), 1_000);
         assert_eq!(a.shown(&st), Some(Activity::Osd(Osd::Volume { pct: 10, muted: true })));
-        assert!(!a.animating(), "the charging animation is not on show");
+        assert!(!a.animating(&st), "the charging animation is not on show");
         a.tick(2_500);
         assert_eq!(a.shown(&st), Some(Activity::Ime(Ime::Latin)), "the OSD ran out: the flash");
         a.tick(3_300);
@@ -796,6 +796,21 @@ mod tests {
         assert_eq!(a.shown(&track), Some(Activity::Ue { expanded: false }), "5G over music");
         let empty_hover = AppState { hovered: true, ..AppState::default() };
         assert_eq!(a.shown(&empty_hover), Some(Activity::Ue { expanded: true }), "hovering the 5G view expands it");
+        let media = Some(crate::Media { title: "Song".into(), playing: true, ..crate::Media::default() });
+        let music_hover = AppState { hovered: true, media, ..AppState::default() };
+        assert_eq!(a.shown(&music_hover), None, "hovering a playing track shows the player, not 5G");
+    }
+
+    #[test]
+    fn charging_animates_only_while_on_show() {
+        let mut a = on();
+        a.push(Activity::Charging { pct: 40 }, 0);
+        assert!(a.animating(&AppState::default()));
+        let note = Note { id: 1, app: "x".into(), ..Note::default() };
+        let banner = AppState { fresh: vec![note.clone()], notes: vec![note], ..AppState::default() };
+        assert!(!a.animating(&banner), "under the banner");
+        assert!(!a.animating(&AppState { hovered: true, ..AppState::default() }), "under the hover");
+        assert!(!a.animating(&AppState { feedback: Some(Feedback::Workspace), ..AppState::default() }), "under feedback");
     }
 
     #[test]
@@ -803,7 +818,7 @@ mod tests {
         let mut a = on();
         a.ue(UeUpdate { rsrp: vec![(100, -90.0)], ..running(true) }, 0);
         assert_eq!(a.shown(&AppState::default()), Some(Activity::Ue { expanded: false }));
-        assert!(!a.waiting() && !a.animating());
+        assert!(!a.waiting() && !a.animating(&AppState::default()));
         a.ue(UeUpdate::default(), 10);
         assert_eq!(a.shown(&AppState::default()), None, "logs stopped");
         assert!(a.ue_live().rsrp.is_empty());

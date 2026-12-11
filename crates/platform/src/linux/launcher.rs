@@ -25,7 +25,7 @@ use island_core::{
     i18n::Lang,
     launcher::{self, Action, Clip, Entry, History, Sources, desktop},
 };
-use island_draw::{FontSpec, LauncherDrawn, LauncherView, Pixmap, draw_launcher, launcher_size};
+use island_draw::{FontSpec, LauncherDrawn, LauncherView, Pixmap, clear_emoji_cache, draw_launcher, launcher_size};
 use smithay_client_toolkit::{
     reexports::calloop::channel::Sender,
     seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind},
@@ -209,6 +209,7 @@ impl App {
         if self.launcher.open.take().is_some() {
             self.keyboard.text_off();
             self.launcher.generation += 1;
+            clear_emoji_cache();
         }
     }
 

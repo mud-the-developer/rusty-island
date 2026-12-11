@@ -66,7 +66,7 @@ pub enum DeskMsg {
     Launcher(super::launcher::LauncherMsg),
     /// The password prompt's answer for Wi-Fi network `ssid` (None: cancelled). Sent by `prompt.rs` (W4) for
     /// `App::ask_password`; handled by `control.rs` (W2).
-    Password { ssid: String, psk: Option<String> },
+    Password { ssid: String, psk: Option<super::prompt::Secret> },
     /// A notification the island makes itself (the 5G notes, a failed UE action): into the store.
     Inject(InjectNote),
 }

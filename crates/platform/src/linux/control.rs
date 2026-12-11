@@ -17,6 +17,7 @@ use super::{
     App, Wheel,
     desk::{DeskMsg, InjectNote, VolumeOp},
     panels::{pixmap, scale_of},
+    prompt::Secret,
     scale::{Map, Scale120},
     surface::Surface,
 };
@@ -409,6 +410,8 @@ impl App {
                         super::wifi::join(sys, device, n, how, None, self.ctl.sender());
                     }
                     Join::Password => {
+                        // cancel a prompt already open first: its `psk: None` answer would take the request stored next
+                        self.close_prompt();
                         let ssid = n.ssid.clone();
                         self.center.asking = Some((n, device));
                         self.ask_password(ssid);
@@ -518,9 +521,9 @@ impl App {
     }
 
     /// The password prompt's answer for `ssid` (None: cancelled).
-    pub(super) fn wifi_password(&mut self, ssid: String, psk: Option<String>) {
+    pub(super) fn wifi_password(&mut self, ssid: String, psk: Option<Secret>) {
         let Some((n, device)) = self.center.asking.take_if(|a| a.0.ssid == ssid) else { return };
-        let Some(psk) = psk.filter(|p| !p.is_empty()) else { return };
+        let Some(psk) = psk.filter(|p| !p.as_str().is_empty()) else { return };
         self.center.joining = Some((ssid, Link::Connecting));
         super::wifi::join(self.ctl.system_bus().cloned(), device, n, Join::Password, Some(psk), self.ctl.sender());
         self.center_views();

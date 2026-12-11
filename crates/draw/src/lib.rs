@@ -19,6 +19,7 @@ pub use dashboard::{DashHits, DashView, ago, dashboard_size, draw_dashboard};
 // milestone 4: the builders' own modules export everything they make pub (W2 control, W3 dock, W4 launcher)
 pub use control::*;
 pub use dock::*;
+pub use emoji::clear_emoji_cache;
 pub use island::{Accent, Drawn, IslandView, PLAYER, Rect, SHOULDER, draw_island, inside, open_height, shows_player, shrink};
 pub use launcher::*;
 pub use menu::{MenuDrawn, MenuLayout, draw_menu, menu_size};

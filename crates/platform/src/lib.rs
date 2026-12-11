@@ -135,7 +135,7 @@ impl Island {
         self.drawn = draw_island(&mut self.pm, &mut self.fonts, &view);
         // the open player keeps drawing while the song plays: its level bars dance and its progress moves
         let playing = self.state.mode == UiMode::Open && shows_player(&self.state) && self.state.media.as_ref().is_some_and(|m| m.playing);
-        moving_w || moving_h || playing || self.activities.animating()
+        moving_w || moving_h || playing || self.activities.animating(&self.state)
     }
 
     /// The last frame: premultiplied RGBA.

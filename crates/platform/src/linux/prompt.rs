@@ -46,23 +46,42 @@ struct Open {
     pool: SlotPool,
 }
 
-/// The password typed so far, overwritten when dropped (its buffer never grows: no stale copies).
-struct Secret(String);
+/// A password: the one typed so far, then the answer on its way to NetworkManager. Its whole buffer is overwritten
+/// when dropped (the prompt's buffer never grows: no stale copies), and it never prints.
+pub struct Secret(String);
 
 impl Secret {
     fn new() -> Self {
         Self(String::with_capacity(PSK_MAX * 4))
     }
 
-    fn take(&mut self) -> String {
-        std::mem::replace(&mut self.0, String::with_capacity(PSK_MAX * 4))
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::new())
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Clone for Secret {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
     }
 }
 
 impl Drop for Secret {
     fn drop(&mut self) {
         let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
+        // the spare capacity too: what Backspace and Clear left behind
+        bytes.clear();
+        bytes.resize(bytes.capacity(), 0);
         std::hint::black_box(&bytes);
     }
 }
