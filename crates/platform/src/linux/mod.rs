@@ -18,11 +18,10 @@ use self::{
 };
 use crate::Island;
 use island_core::{
-    Snapshot,
+    Note, Snapshot,
     island::{AppEvent, Effect},
 };
 use smithay_client_toolkit::{
-    activation::{ActivationHandler, ActivationState, RequestData},
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_dispatch2, delegate_registry,
     dispatch2::Dispatch2,
@@ -65,6 +64,10 @@ use wayland_protocols::wp::{
         wp_fractional_scale_v1::{self, WpFractionalScaleV1},
     },
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+};
+use wayland_protocols::xdg::activation::v1::client::{
+    xdg_activation_token_v1::{self, XdgActivationTokenV1},
+    xdg_activation_v1::XdgActivationV1,
 };
 
 /// How often `Tick` comes while the island waits for a deadline (a banner, feedback), as on Windows.
@@ -128,7 +131,7 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
         outputs: OutputState::new(&globals, &qh),
         seats: SeatState::new(&globals, &qh),
         cursor_shape: CursorShapeManager::bind(&globals, &qh).ok(),
-        activation: ActivationState::bind(&globals, &qh).ok(),
+        activation: globals.bind(&qh, 1..=1, Own).ok(),
         compositor,
         layer_shell,
         shm,
@@ -193,7 +196,7 @@ struct App {
     pool: SlotPool,
     fractional: Option<(WpFractionalScaleManagerV1, WpViewporter)>,
     cursor_shape: Option<CursorShapeManager>,
-    activation: Option<ActivationState>,
+    activation: Option<XdgActivationV1>,
     surface: Option<Surface>,
     pointer: Option<Pointer>,
     /// Whether the pointer is on the pill.
@@ -292,13 +295,13 @@ impl App {
             }
             Effect::OpenNotification { id } => match (&self.activation, &self.pointer, &self.surface) {
                 (Some(activation), Some(p), Some(s)) => {
-                    let data = RequestData {
-                        app_id: self.ctl.desktop_entry(id),
-                        seat_and_serial: Some((p.seat.clone(), p.serial)),
-                        surface: Some(s.layer.wl_surface().clone()),
-                        udata: id,
-                    };
-                    activation.request_token(&self.qh, data);
+                    let token = activation.get_activation_token(&self.qh, Token(id));
+                    if let Some(app_id) = self.ctl.desktop_entry(id) {
+                        token.set_app_id(app_id);
+                    }
+                    token.set_serial(p.serial, &p.seat);
+                    token.set_surface(s.layer.wl_surface());
+                    token.commit();
                     self.opening.push(Opening { id, closes: Vec::new() });
                     // a compositor that never answers must not keep the note from opening (and closing)
                     let _ = self.handle.insert_source(Timer::from_duration(TOKEN_WAIT), move |_, (), app: &mut App| {
@@ -355,6 +358,14 @@ impl App {
             }
             DeskMsg::Control(Control::Clear) => self.event(AppEvent::ClearNotes),
             part => {
+                if let DeskMsg::Notes(notes) = &part {
+                    // closed elsewhere (CloseNotification, the cap, replacement): their deadlines go with them
+                    for id in stale(self.expiry.keys().copied(), notes) {
+                        if let Some(t) = self.expiry.remove(&id) {
+                            self.handle.remove(t);
+                        }
+                    }
+                }
                 if self.desk.apply(part) {
                     self.publish();
                 }
@@ -362,9 +373,11 @@ impl App {
         }
     }
 
-    /// Hands the island the desk's snapshot when it changed.
+    /// Hands the island the desk's snapshot when it changed. A clicked note waiting for its token is gone already
+    /// for the island: back in a snapshot it would come again as news.
     fn publish(&mut self) {
-        let snapshot = self.desk.snapshot();
+        let mut snapshot = self.desk.snapshot();
+        snapshot.notes.retain(|n| !self.opening.iter().any(|o| o.id == n.id));
         if snapshot != self.last {
             self.last = snapshot.clone();
             let now_ms = self.now();
@@ -574,8 +587,29 @@ impl Wheel {
     }
 }
 
-/// The user data of the protocol objects sctk has no helpers for: fractional scale and the viewporter.
+/// The ids among `timers` that `notes` no longer has.
+fn stale(timers: impl Iterator<Item = u64>, notes: &[Note]) -> Vec<u64> {
+    timers.filter(|id| !notes.iter().any(|n| n.id == *id)).collect()
+}
+
+/// The user data of the protocol objects sctk has no helpers for: fractional scale, the viewporter, activation.
 struct Own;
+
+/// An activation token asked for on a click on notification `.0`.
+struct Token(u64);
+
+impl Dispatch2<XdgActivationV1, App> for Own {
+    fn event(&self, _: &mut App, _: &XdgActivationV1, _: <XdgActivationV1 as Proxy>::Event, _: &Connection, _: &QueueHandle<App>) {}
+}
+
+impl Dispatch2<XdgActivationTokenV1, App> for Token {
+    fn event(&self, app: &mut App, proxy: &XdgActivationTokenV1, e: xdg_activation_token_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let xdg_activation_token_v1::Event::Done { token } = e {
+            proxy.destroy();
+            app.opened(self.0, Some(token));
+        }
+    }
+}
 
 impl Dispatch2<WpFractionalScaleV1, App> for Own {
     fn event(&self, app: &mut App, proxy: &WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &Connection, _: &QueueHandle<App>) {
@@ -722,14 +756,6 @@ impl PointerHandler for App {
     }
 }
 
-impl ActivationHandler for App {
-    type RequestUdata = u64;
-
-    fn new_token(&mut self, token: String, data: &RequestData<u64>) {
-        self.opened(data.udata, Some(token));
-    }
-}
-
 impl ShmHandler for App {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -752,6 +778,15 @@ mod tests {
 
     fn axis(value120: i32, absolute: f64, stop: bool) -> AxisScroll {
         AxisScroll { absolute, value120, stop, ..AxisScroll::default() }
+    }
+
+    #[test]
+    fn deadlines_of_notes_closed_elsewhere_are_dropped() {
+        let note = |id| Note { id, app: "a".into(), title: "t".into(), body: String::new(), at: 0, icon: None };
+        let mut gone = stale([1, 2, 3, 4].into_iter(), &[note(2), note(4), note(9)]);
+        gone.sort_unstable();
+        assert_eq!(gone, [1, 3]);
+        assert!(stale([5].into_iter(), &[note(5)]).is_empty());
     }
 
     #[test]
