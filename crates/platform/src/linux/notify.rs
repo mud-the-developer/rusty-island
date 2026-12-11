@@ -9,7 +9,7 @@ use super::{
     desk::{Control, DeskMsg, Reason, StartError},
     desktop,
     icons::{self, ImageData},
-    notes::{Incoming, Store},
+    notes::{self, Incoming, Store},
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
@@ -274,7 +274,13 @@ fn incoming(
     mut hints: HashMap<String, Hint>,
     expire_timeout: i32,
 ) -> Incoming {
-    let desktop_entry = hints.get("desktop-entry").and_then(Hint::text).map(|d| d.trim_end_matches(".desktop").to_string()).filter(|d| !d.is_empty());
+    // a desktop id is a file name: anything longer than one, or with a slash, is no desktop id
+    let desktop_entry = hints
+        .get("desktop-entry")
+        .and_then(Hint::text)
+        .map(|d| d.trim_end_matches(".desktop"))
+        .filter(|d| !d.is_empty() && d.len() <= 255 && !d.contains('/'))
+        .map(str::to_string);
     let entry = desktop_entry.as_deref().and_then(desktop::entry);
     let image = ["image-data", "image_data", "icon_data"].iter().find_map(|k| match hints.remove(*k) {
         Some(Hint::Image(d)) => Some(d),
@@ -292,9 +298,9 @@ fn incoming(
         if app_name.trim().is_empty() { entry.as_ref().and_then(|e| e.name.clone()).or_else(|| desktop_entry.clone()).unwrap_or_default() } else { app_name };
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     Incoming {
-        app,
-        summary,
-        body,
+        app: notes::app(&app),
+        title: notes::title(&summary),
+        body: notes::body(&body),
         icon,
         desktop_entry,
         default_action: actions.iter().step_by(2).any(|k| k == "default"),
@@ -413,5 +419,18 @@ mod tests {
         assert!(!n.default_action);
         assert!(!n.transient && !n.critical);
         assert_eq!(n.app, "app");
+    }
+
+    #[test]
+    fn client_strings_are_bounded_and_odd_desktop_ids_dropped() {
+        let entry = |id: String| {
+            let hints = HashMap::from([("desktop-entry".to_string(), Hint::Text(id))]);
+            incoming("a".repeat(10_000), "", "<b>s</b>".into(), "<i>b</i> &amp; c".into(), &[], hints, -1)
+        };
+        let n = entry("../../etc/x".into());
+        assert_eq!(n.desktop_entry, None, "a slash is no desktop id");
+        assert_eq!((n.app.chars().count(), n.title.as_str(), n.body.as_str()), (101, "<b>s</b>", "b & c"), "the summary is not markup");
+        assert_eq!(entry("x".repeat(256)).desktop_entry, None, "longer than a file name");
+        assert_eq!(entry("x".repeat(255)).desktop_entry.map(|d| d.len()), Some(255));
     }
 }
