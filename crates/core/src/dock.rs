@@ -118,33 +118,91 @@ pub fn click_target(item: &DockItem, focused: Option<u64>) -> Option<u64> {
 /// the Linux backend's `Desk`, updated on every notes or windows change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Badges {
-    // contract stub (W3): fields are W3's
+    /// The notes read (there while their app had focus), by [`fingerprint`]; only notes still in the list are kept.
+    read: Vec<u64>,
+    /// The unread notes after the last update, by [`fingerprint`]: a change here may change a badge.
+    unread: Vec<u64>,
+}
+
+/// A note as the badges tell it apart: a note replaced under the same id with new text counts as new.
+fn fingerprint(n: &Note) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (n.id, n.at, &n.app, &n.title, &n.body).hash(&mut h);
+    h.finish()
+}
+
+/// Whether note `n`'s `desktop-entry` names app `app_id` (without case).
+fn entry_of(n: &Note, app_id: &str) -> bool {
+    n.desktop_entry.as_deref().is_some_and(|e| same(e, app_id))
+}
+
+/// Whether note `n`'s app name is app `app_id` (without case).
+fn named(n: &Note, app_id: &str) -> bool {
+    same(&n.app, app_id)
+}
+
+fn same(a: &str, b: &str) -> bool {
+    !a.is_empty() && (a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase())
 }
 
 impl Badges {
     /// The notes, niri's windows or the focused window changed: notes of the focused window's app count as read
     /// (now and while it keeps focus). True when a badge may have changed (the dock is redrawn).
     pub fn update(&mut self, notes: &[Note], windows: &[NiriWindow], focused: Option<u64>) -> bool {
-        // contract stub (W3): no badges yet
-        let _ = (notes, windows, focused);
-        false
+        let prints: Vec<u64> = notes.iter().map(fingerprint).collect();
+        self.read.retain(|r| prints.contains(r));
+        let app = focused.and_then(|f| windows.iter().find(|w| w.id == f)).map(|w| w.app_id.as_str()).filter(|a| !a.is_empty());
+        if let Some(app) = app {
+            for (n, p) in notes.iter().zip(&prints) {
+                if (entry_of(n, app) || named(n, app)) && !self.read.contains(p) {
+                    self.read.push(*p);
+                }
+            }
+        }
+        let unread: Vec<u64> = prints.into_iter().filter(|p| !self.read.contains(p)).collect();
+        let changed = unread != self.unread;
+        self.unread = unread;
+        changed
     }
 
     /// Sets each item's [`DockItem::badge`]: its unread notes, matched by `desktop_entry` or the app name to the app id
-    /// without case.
+    /// without case. A note whose desktop entry names a dock app counts for that app only.
     pub fn fill(&self, items: &mut [DockItem], notes: &[Note]) {
-        // contract stub (W3): no badges yet
-        let _ = (items, notes);
+        for item in items.iter_mut() {
+            item.badge = 0;
+        }
+        for n in notes.iter().filter(|n| !self.read.contains(&fingerprint(n))) {
+            let target = items.iter().position(|i| entry_of(n, &i.app_id)).or_else(|| items.iter().position(|i| named(n, &i.app_id)));
+            if let Some(i) = target {
+                items[i].badge = items[i].badge.saturating_add(1);
+            }
+        }
     }
 }
+
+/// The magnification under the cursor.
+pub const MAGNIFY: f32 = 1.5;
+/// How far the magnification reaches from the cursor, in icon pitches: the icon under it and two neighbours on each
+/// side grow; the third is back at 1.0.
+pub const REACH: f32 = 3.0;
 
 /// The magnification of each icon for the cursor at `cursor` (None: not hovered), all in the same units as
 /// `centres` (the icons' resting centres) and `pitch` (their spacing): 1.5 at the cursor, falling off over two
 /// neighbours, 1.0 elsewhere.
+///
+/// The curve is a raised cosine of the distance over [`REACH`] pitches: smooth at the cursor and where it meets 1.0,
+/// and its growth sums to `(MAGNIFY - 1) × REACH` icons wherever the cursor is along a long dock, so the dock widens
+/// by a constant amount while the cursor moves along it.
 #[must_use]
 pub fn magnify(centres: &[f32], cursor: Option<f32>, pitch: f32) -> Vec<f32> {
-    let _ = (centres, cursor, pitch);
-    todo!("contract stub (W3)")
+    let Some(c) = cursor.filter(|c| c.is_finite() && pitch > 0.0) else { return vec![1.0; centres.len()] };
+    let reach = REACH * pitch;
+    let bell = |x: f32| {
+        let t = ((x - c).abs() / reach).min(1.0);
+        0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+    };
+    centres.iter().map(|&x| 1.0 + (MAGNIFY - 1.0) * bell(x)).collect()
 }
 
 /// What the dock's right-click menu does. W3 may change this enum freely (no other caller).
@@ -159,26 +217,96 @@ pub enum DockAction {
     Unpin,
 }
 
-/// The right-click menu of `item`: "New window", "Close" / "Close all", "Pin" / "Unpin", in `lang`.
+impl DockAction {
+    const ALL: [Self; 5] = [Self::NewWindow, Self::Close, Self::CloseAll, Self::Pin, Self::Unpin];
+
+    /// The menu item id.
+    fn id(self) -> i32 {
+        match self {
+            Self::NewWindow => 1,
+            Self::Close => 2,
+            Self::CloseAll => 3,
+            Self::Pin => 4,
+            Self::Unpin => 5,
+        }
+    }
+}
+
+/// The right-click menu of `item`: "New window" ("Open" when it is not running), "Close" and, with more than one
+/// window, "Close all", then "Pin" / "Unpin", in `lang`; the groups apart by separators.
 #[must_use]
 pub fn menu(item: &DockItem, lang: Lang) -> Vec<MenuItem> {
-    let _ = (item, lang);
-    todo!("contract stub (W3)")
+    let ko = lang == Lang::Ko;
+    let entry = |a: DockAction, label: &str| MenuItem { id: a.id(), label: label.into(), enabled: true, visible: true, ..MenuItem::default() };
+    let separator = |id| MenuItem { id, visible: true, separator: true, ..MenuItem::default() };
+    let mut items = Vec::with_capacity(6);
+    match (item.running(), ko) {
+        (true, false) => items.push(entry(DockAction::NewWindow, "New Window")),
+        (true, true) => items.push(entry(DockAction::NewWindow, "새 창")),
+        (false, false) => items.push(entry(DockAction::NewWindow, "Open")),
+        (false, true) => items.push(entry(DockAction::NewWindow, "열기")),
+    }
+    if item.running() {
+        items.push(separator(-1));
+        items.push(entry(DockAction::Close, if ko { "닫기" } else { "Close" }));
+        if item.windows.len() > 1 {
+            let label = if ko { format!("창 {}개 모두 닫기", item.windows.len()) } else { format!("Close All {} Windows", item.windows.len()) };
+            items.push(entry(DockAction::CloseAll, &label));
+        }
+    }
+    items.push(separator(-2));
+    items.push(match (item.pinned, ko) {
+        (false, false) => entry(DockAction::Pin, "Pin to Dock"),
+        (false, true) => entry(DockAction::Pin, "독에 고정"),
+        (true, false) => entry(DockAction::Unpin, "Unpin from Dock"),
+        (true, true) => entry(DockAction::Unpin, "독 고정 해제"),
+    });
+    items
 }
 
 /// The action of menu item `id` (from [`menu`]).
 #[must_use]
 pub fn action(id: i32) -> Option<DockAction> {
-    let _ = id;
-    todo!("contract stub (W3)")
+    DockAction::ALL.into_iter().find(|a| a.id() == id)
 }
 
 /// The pins after dragging `items[from]` to position `to` among the items: pinned ones move within the pins; an
-/// unpinned one dropped into the pinned range is pinned there.
+/// unpinned one dropped into the pinned range is pinned there. `to` is where the item ends up, counted in the items
+/// as they are now (`items.len() - 1` at most); the pinned range reaches up to the first unpinned item's place, so an
+/// unpinned app dragged left up to the pins is pinned after them. The pins come back without empty or duplicate
+/// entries, as [`fold`] shows them.
 #[must_use]
 pub fn reorder(pins: &[String], items: &[DockItem], from: usize, to: usize) -> Vec<String> {
-    let _ = (pins, items, from, to);
-    todo!("contract stub (W3)")
+    let mut out: Vec<String> = Vec::with_capacity(pins.len() + 1);
+    for p in pins.iter().filter(|p| !p.is_empty()) {
+        if !out.iter().any(|o| same(o, p)) {
+            out.push(p.clone());
+        }
+    }
+    let Some(item) = items.get(from) else { return out };
+    let n = out.len();
+    match out.iter().position(|p| same(p, &item.app_id)) {
+        Some(at) => {
+            let pin = out.remove(at);
+            out.insert(to.min(n - 1), pin);
+        }
+        None if to <= n && to != from => out.insert(to, item.app_id.clone()),
+        None => {}
+    }
+    out
+}
+
+/// Where `items[from]` lands when dropped at `to` (as [`reorder`] places it): a pinned app among the pins, an
+/// unpinned one at `to` when that is in the pinned range (up to the first unpinned item's place), else back where it
+/// was. The dock opens the gap there while dragging.
+#[must_use]
+pub fn drop_at(items: &[DockItem], from: usize, to: usize) -> usize {
+    let n = items.iter().filter(|i| i.pinned).count();
+    match items.get(from) {
+        Some(i) if i.pinned => to.min(n.saturating_sub(1)),
+        Some(_) if to <= n => to,
+        _ => from,
+    }
 }
 
 #[cfg(test)]
@@ -248,5 +376,126 @@ mod tests {
         // one window: it stays
         let one = DockItem { windows: vec![8], ..DockItem::default() };
         assert_eq!((click_target(&one, Some(8)), click_target(&one, None)), (Some(8), Some(8)));
+    }
+    fn note(id: u64, app: &str, entry: Option<&str>) -> Note {
+        Note { id, app: app.into(), title: format!("t{id}"), desktop_entry: entry.map(String::from), ..Note::default() }
+    }
+
+    fn badges_of(b: &Badges, items: &[DockItem], notes: &[Note]) -> Vec<u32> {
+        let mut items = items.to_vec();
+        b.fill(&mut items, notes);
+        items.iter().map(|i| i.badge).collect()
+    }
+
+    #[test]
+    fn badges_match_the_desktop_entry_first_then_the_app_name_and_clear_on_focus() {
+        let pins: Vec<String> = ["org.telegram.desktop", "firefox", "kitty"].map(String::from).into();
+        let windows = [win(1, "org.telegram.desktop", Some(1)), win(2, "firefox", Some(2)), win(3, "kitty", Some(3))];
+        let items = fold(&pins, &windows, None, &HashMap::new());
+        let notes = vec![
+            note(10, "Telegram Desktop", Some("org.telegram.desktop")),
+            note(11, "Telegram Desktop", Some("ORG.Telegram.Desktop")),
+            note(12, "Firefox", None),
+            // the entry names no dock app: the app name still matches
+            note(13, "kitty", Some("kitty-open")),
+            // an entry that names a dock app wins over a name that names another
+            note(14, "firefox", Some("kitty")),
+            note(15, "5G", None),
+        ];
+        let mut b = Badges::default();
+        assert!(b.update(&notes, &windows, Some(3)), "kitty is focused: its notes are read at once");
+        assert_eq!(badges_of(&b, &items, &notes), [2, 1, 0]);
+        // telegram gets focus: its two clear, and stay clear after it loses focus
+        assert!(b.update(&notes, &windows, Some(1)));
+        assert_eq!(badges_of(&b, &items, &notes), [0, 1, 0]);
+        assert!(b.update(&notes, &windows, Some(2)), "firefox's own note, by its name");
+        assert_eq!(badges_of(&b, &items, &notes), [0, 0, 0]);
+        assert!(!b.update(&notes, &windows, None), "nothing changed");
+        // a new note while another app is focused counts; replaced text under the same id counts as new
+        let mut more = notes.clone();
+        more.push(note(16, "Firefox", None));
+        more[2].body = "again".into();
+        assert!(b.update(&more, &windows, None));
+        assert_eq!(badges_of(&b, &items, &more), [0, 2, 0]);
+        // dismissing an unread note drops its badge
+        more.pop();
+        assert!(b.update(&more, &windows, None));
+        assert_eq!(badges_of(&b, &items, &more), [0, 1, 0]);
+        // a window without an app id clears nothing
+        let anon = [win(9, "", Some(9))];
+        assert!(!b.update(&more, &anon, Some(9)));
+    }
+
+    #[test]
+    fn the_magnification_peaks_at_the_cursor_and_falls_off_over_two_neighbours() {
+        let pitch = 60.0;
+        let centres: Vec<f32> = (0..9).map(|i| 30.0 + i as f32 * pitch).collect();
+        assert_eq!(magnify(&centres, None, pitch), vec![1.0; 9], "not hovered");
+        let m = magnify(&centres, Some(centres[4]), pitch);
+        assert!((m[4] - MAGNIFY).abs() < 1e-6);
+        for i in 0..4 {
+            assert!((m[4 - i] - m[4 + i]).abs() < 1e-5, "symmetric: {m:?}");
+            assert!(m[4 + i] >= m[4 + i + 1], "falls off monotonically: {m:?}");
+        }
+        assert!(m[5] > 1.3 && m[6] > 1.05, "two neighbours grow: {m:?}");
+        assert!(m[3..=5].iter().all(|&s| s > 1.0) && m[2] > 1.0);
+        assert_eq!((m[1], m[7], m[0], m[8]), (1.0, 1.0, 1.0, 1.0), "three away and beyond: 1.0");
+        // between two icons: both grow alike, and smoothly with the cursor
+        let mid = magnify(&centres, Some(centres[4] + pitch / 2.0), pitch);
+        assert!((mid[4] - mid[5]).abs() < 1e-5 && mid[4] < MAGNIFY);
+        let near = magnify(&centres, Some(centres[4] + 1.0), pitch);
+        assert!((near[4] - MAGNIFY).abs() < 0.01, "continuous at the peak");
+        // the total growth is the same wherever the cursor is along a long dock
+        let total = |c: f32| magnify(&centres, Some(c), pitch).iter().map(|s| s - 1.0).sum::<f32>();
+        for c in [centres[4], centres[4] + 13.0, centres[4] + 30.0] {
+            assert!((total(c) - (MAGNIFY - 1.0) * REACH).abs() < 1e-4, "{c}: {}", total(c));
+        }
+        assert_eq!(magnify(&centres, Some(1e9), pitch), vec![1.0; 9], "far away");
+        assert_eq!(magnify(&centres, Some(f32::NAN), pitch), vec![1.0; 9]);
+    }
+
+    #[test]
+    fn the_menu_follows_the_apps_state_and_maps_back_to_actions() {
+        let labels = |item: &DockItem, lang| menu(item, lang).into_iter().map(|m| (m.id, m.label, m.separator)).collect::<Vec<_>>();
+        let ids = |item: &DockItem| menu(item, Lang::En).into_iter().filter(|m| !m.separator).map(|m| action(m.id).unwrap()).collect::<Vec<_>>();
+        let pinned_idle = DockItem { app_id: "firefox".into(), pinned: true, ..DockItem::default() };
+        assert_eq!(ids(&pinned_idle), [DockAction::NewWindow, DockAction::Unpin], "not running: nothing to close");
+        assert_eq!(labels(&pinned_idle, Lang::En)[0].1, "Open");
+        let one = DockItem { app_id: "mpv".into(), windows: vec![4], ..DockItem::default() };
+        assert_eq!(ids(&one), [DockAction::NewWindow, DockAction::Close, DockAction::Pin]);
+        let two = DockItem { app_id: "kitty".into(), pinned: true, windows: vec![4, 2], ..DockItem::default() };
+        assert_eq!(ids(&two), [DockAction::NewWindow, DockAction::Close, DockAction::CloseAll, DockAction::Unpin]);
+        let en = labels(&two, Lang::En);
+        assert_eq!(en.iter().filter(|l| l.2).count(), 2, "separators between the groups");
+        assert!(en.iter().any(|l| l.1 == "Close All 2 Windows"));
+        let ko = labels(&two, Lang::Ko);
+        assert_eq!(ko.iter().filter(|l| !l.2).map(|l| l.1.as_str()).collect::<Vec<_>>(), ["새 창", "닫기", "창 2개 모두 닫기", "독 고정 해제"]);
+        assert!(menu(&two, Lang::En).iter().all(|m| m.visible && (m.separator || m.enabled)));
+        assert_eq!(action(-1), None, "a separator does nothing");
+        assert_eq!(action(99), None);
+    }
+
+    #[test]
+    fn dragging_reorders_the_pins_and_pins_an_app_dropped_among_them() {
+        let pins: Vec<String> = ["kitty", "firefox", "thunar", "Kitty", ""].map(String::from).into();
+        let windows = [win(1, "mpv", Some(1)), win(2, "Foot", Some(2))];
+        let items = fold(&pins, &windows, None, &HashMap::new());
+        let ids: Vec<&str> = items.iter().map(|i| i.app_id.as_str()).collect();
+        assert_eq!(ids, ["kitty", "firefox", "thunar", "mpv", "Foot"]);
+        let r = |from, to| reorder(&pins, &items, from, to);
+        assert_eq!(r(0, 2), ["firefox", "thunar", "kitty"], "a pin moves right");
+        assert_eq!(r(2, 0), ["thunar", "kitty", "firefox"], "and left");
+        assert_eq!(r(1, 1), ["kitty", "firefox", "thunar"], "in place: the pins as they show (no duplicate or empty)");
+        assert_eq!(r(0, 4), ["firefox", "thunar", "kitty"], "a pin stays among the pins");
+        assert_eq!(r(4, 1), ["kitty", "Foot", "firefox", "thunar"], "a running app dropped among the pins is pinned there");
+        assert_eq!(r(4, 3), ["kitty", "firefox", "thunar", "Foot"], "up to the pins' end: pinned after them");
+        assert_eq!(r(3, 3), ["kitty", "firefox", "thunar"], "not moved: not pinned");
+        assert_eq!(r(3, 4), ["kitty", "firefox", "thunar"], "moved among the running apps: nothing changes");
+        assert_eq!(r(9, 0), ["kitty", "firefox", "thunar"], "a stale index changes nothing");
+        // the gap the dock opens while dragging is where the drop lands
+        let at = |from, to| drop_at(&items, from, to);
+        assert_eq!([at(0, 2), at(0, 4), at(4, 1), at(4, 3), at(3, 4), at(3, 3), at(9, 0)], [2, 2, 1, 3, 3, 3, 9]);
+        let none = fold(&[], &windows, None, &HashMap::new());
+        assert_eq!(reorder(&[], &none, 1, 0), ["Foot"], "the first pin");
     }
 }

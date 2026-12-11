@@ -1,25 +1,36 @@
 //! The dock (Linux): a plate of app icons at the bottom centre, a running dot under running apps, the focused app
-//! highlighted, and above the hovered icon a tooltip with its name. The surface is taller than the plate to leave
-//! room for the tooltip; that room is transparent and outside the input region.
+//! highlighted, unread badges, and above the hovered icon a tooltip with its name. Under the pointer the icons grow
+//! like macOS's (up to [`MAGNIFY`] at the cursor, standing on the plate's baseline) and the plate widens with them;
+//! a dragged icon lifts off the plate while the others make room. The surface is wider and taller than the plate at
+//! rest to leave room for the magnified icons and the tooltip; that room is transparent and outside the input region
+//! unless the icons fill it.
 
 use crate::{
     Fonts, Rect, Rgba, Weight, inside,
     island::{EDGE, TEXT, baseline, fill, rrect, stroke},
 };
-use island_core::{Icon, dock::DockItem};
+use island_core::{
+    Icon,
+    dock::{DockItem, MAGNIFY, REACH, magnify},
+};
 use tiny_skia::{FilterQuality, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Transform};
 
 /// The plate: translucent graphite with the island's faint rim.
 const PLATE: Rgba = Rgba(28, 28, 31, 205);
 /// The tooltip: solid, so its text keeps 7:1 over any window.
 const TIP: Rgba = Rgba(28, 28, 31, 255);
-/// Behind the focused app's icon, and a softer one under the pointer.
+/// Behind the focused app's icon, and a softer one under the pointer (or behind the app whose menu is open).
 const FOCUS: Rgba = Rgba(255, 255, 255, 44);
 const HOVER: Rgba = Rgba(255, 255, 255, 26);
+/// The unread badge: a red pill, deep enough for its white count at 7:1, with a dark ring to lift it off the icon.
+const BADGE: Rgba = Rgba(176, 22, 26, 255);
+const BADGE_RING: Rgba = Rgba(0, 0, 0, 52);
+/// A dragged icon's shadow, one layer of its soft edge.
+const SHADOW: Rgba = Rgba(0, 0, 0, 22);
 
 /// Every text colour on the plate it is drawn on (R14).
 #[cfg(test)]
-pub(crate) const PAIRS: &[(Rgba, Rgba)] = &[(TEXT, TIP)];
+pub(crate) const PAIRS: &[(Rgba, Rgba)] = &[(TEXT, TIP), (TEXT, BADGE)];
 
 // The layout at 100 %.
 const PAD: f32 = 8.0;
@@ -32,36 +43,70 @@ const TIP_GAP: f32 = 6.0;
 const TIP_PX: f32 = 12.5;
 /// The surface is at least this wide, so a tooltip over a short dock is not cut.
 const TIP_MAX: f32 = 220.0;
-const LIFT: f32 = 2.0;
+/// A dragged icon: how far it lifts off its resting place, and how much it grows.
+const DRAG_LIFT: f32 = 10.0;
+const DRAG_GROW: f32 = 1.12;
+/// The badge's height as a share of its icon's side.
+const BADGE_H: f32 = 0.4;
 
 /// The dock surface's geometry in physical px for a number of items.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DockSize {
-    /// The surface (and buffer) size: the plate, the bottom margin under it and the tooltip room above it.
+    /// The surface (and buffer) size: the plate at rest with room on both sides for it to widen, the bottom margin
+    /// under it, and above it the room for the magnified icons and the tooltip.
     pub w: u32,
     pub h: u32,
-    /// The plate inside the surface: the input region.
+    /// The plate at rest inside the surface: the input region while the dock is not magnified.
     pub plate: Rect,
     /// The exclusive zone: from the surface's bottom edge to the plate's top (plate height + bottom margin).
     pub zone: u32,
 }
 
+/// An icon being dragged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockDrag {
+    /// The dragged item: drawn lifted under the pointer instead of in its slot.
+    pub from: usize,
+    /// The pointer's x on the surface (px).
+    pub x: f32,
+}
+
 /// How the dock is drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DockLayout {
+pub struct DockLayout<'a> {
     /// The icons' size in px at 100 % (`[dock] icon_px`).
     pub icon_px: f32,
     /// 1.0 at 100 % display scale (the island's R3 draw scale).
     pub scale: f32,
-    /// The hovered item's index: highlighted, with its tooltip.
+    /// The hovered item's index: its tooltip.
     pub hover: Option<usize>,
+    /// The pointer's x on the surface (px) the magnification centres on: while hovered, and while it settles after.
+    pub cursor: Option<f32>,
+    /// How far the magnification is in: 0 at rest, 1 fully up (eased by the caller).
+    pub magnify: f32,
+    /// Each item's sideways shift in icon pitches (the others making room for a dragged icon); missing ones are 0.
+    pub shift: &'a [f32],
+    pub drag: Option<DockDrag>,
+    /// The item whose menu is open: highlighted, without its tooltip.
+    pub menu: Option<usize>,
+}
+
+impl DockLayout<'_> {
+    /// The dock at rest: nothing hovered, magnified, dragged or open.
+    #[must_use]
+    pub fn rest(icon_px: f32, scale: f32) -> Self {
+        Self { icon_px, scale, hover: None, cursor: None, magnify: 0.0, shift: &[], drag: None, menu: None }
+    }
 }
 
 /// Where things landed in a dock frame.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DockDrawn {
-    /// Each item's icon cell in physical px with its index into the items.
+    /// Each item's cell in physical px with its index into the items: from the top of its icon (or the plate's,
+    /// whichever is higher) to the plate's bottom; the cells meet, and the outer ones reach the plate's ends.
     pub hits: Vec<(Rect, usize)>,
+    /// The plate and the icons standing above it, as drawn: the input region (the plate when at rest).
+    pub input: Rect,
 }
 
 impl DockDrawn {
@@ -83,21 +128,91 @@ fn icon_side(icon_px: f32, s: f32) -> f32 {
     (icon_px * s - 0.01).ceil().max(1.0)
 }
 
+/// The resting metrics: icon side, pad, gap.
+fn metrics(icon_px: f32, s: f32) -> (f32, f32, f32) {
+    (icon_side(icon_px, s), px(PAD, s), px(GAP, s))
+}
+
 /// The surface geometry for `n_items` icons of `icon_px` (at 100 %) at `scale`. Pure: the surface resizes when this
 /// changes.
 #[must_use]
 pub fn dock_size(n_items: usize, icon_px: f32, scale: f32) -> DockSize {
     let s = scale.max(0.1);
-    let icon = icon_side(icon_px, s);
-    let (pad, gap) = (px(PAD, s), px(GAP, s));
+    let (icon, pad, gap) = metrics(icon_px, s);
     let n = n_items as f32;
     let plate_w = 2.0 * pad + n * icon + (n - 1.0).max(0.0) * gap;
     let plate_h = 2.0 * pad + icon;
     let margin = px(MARGIN, s);
+    // the plate widens by at most this, all on one side when the cursor is at an end
+    let grow = ((MAGNIFY - 1.0) * REACH.min(n) * (icon + gap)).ceil();
+    // the magnified icons stand on the resting icons' baseline and reach above the plate
+    let above = ((MAGNIFY - 1.0) * icon - pad).max(0.0).ceil();
     let tip = px(TIP_H + TIP_GAP, s);
-    let w = plate_w.max(px(TIP_MAX, s));
-    let h = tip + plate_h + margin;
-    DockSize { w: w as u32, h: h as u32, plate: (((w - plate_w) / 2.0).floor(), tip, plate_w, plate_h), zone: (plate_h + margin) as u32 }
+    let w = (plate_w + 2.0 * grow).max(px(TIP_MAX, s));
+    let h = tip + above + plate_h + margin;
+    DockSize { w: w as u32, h: h as u32, plate: (((w - plate_w) / 2.0).floor(), tip + above, plate_w, plate_h), zone: (plate_h + margin) as u32 }
+}
+
+/// The resting icon square of item `i` of `n_items` (physical px): where the dock's menu is anchored.
+#[must_use]
+pub fn dock_icon(n_items: usize, icon_px: f32, scale: f32, i: usize) -> Rect {
+    let s = scale.max(0.1);
+    let (icon, pad, gap) = metrics(icon_px, s);
+    let (x, y, _, _) = dock_size(n_items, icon_px, s).plate;
+    (x + pad + i as f32 * (icon + gap), y + pad, icon, icon)
+}
+
+/// The slot of `n_items` at rest nearest to `x` (physical px): where a dragged icon drops.
+#[must_use]
+pub fn dock_slot(n_items: usize, icon_px: f32, scale: f32, x: f32) -> usize {
+    let s = scale.max(0.1);
+    let (icon, pad, gap) = metrics(icon_px, s);
+    let c0 = dock_size(n_items, icon_px, s).plate.0 + pad + icon / 2.0;
+    let slot = ((x - c0) / (icon + gap)).round();
+    if slot.is_nan() { 0 } else { slot.clamp(0.0, n_items.saturating_sub(1) as f32) as usize }
+}
+
+/// One icon as laid out: its centre x and its magnification.
+#[derive(Debug, Clone, Copy)]
+struct Cell {
+    cx: f32,
+    k: f32,
+}
+
+/// The icons' places and the plate's ends (x) for `layout`. At rest the icons sit on whole pixels at their pitch.
+/// Magnified, each icon's cell widens with it and the cell under the cursor keeps the cursor where it was within it,
+/// so the icons spread out from the cursor and the plate widens on both sides (on one, at an end).
+fn cells(n: usize, size: &DockSize, layout: &DockLayout) -> (Vec<Cell>, f32, f32) {
+    let s = layout.scale.max(0.1);
+    let (icon, pad, gap) = metrics(layout.icon_px, s);
+    let pitch = icon + gap;
+    let (x, _, w, _) = size.plate;
+    let c0 = x + pad + icon / 2.0;
+    let shift = |i: usize| layout.shift.get(i).copied().unwrap_or(0.0) * pitch;
+    let a = layout.magnify.clamp(0.0, 1.0);
+    let cursor = layout.cursor.filter(|c| c.is_finite() && a > 0.0 && n > 0);
+    let Some(cursor) = cursor else {
+        return ((0..n).map(|i| Cell { cx: c0 + i as f32 * pitch + shift(i), k: 1.0 }).collect(), x, x + w);
+    };
+    let lo = c0 - pitch / 2.0;
+    let cur = cursor.clamp(lo, lo + n as f32 * pitch);
+    let centres: Vec<f32> = (0..n).map(|i| c0 + i as f32 * pitch).collect();
+    let k: Vec<f32> = magnify(&centres, Some(cur), pitch).into_iter().map(|m| 1.0 + a * (m - 1.0)).collect();
+    let at = (((cur - lo) / pitch).floor().max(0.0) as usize).min(n - 1);
+    let within = (cur - (lo + at as f32 * pitch)) / pitch;
+    // the left edges of the cells, out from the one under the cursor
+    let mut left = vec![0.0; n];
+    left[at] = cur - within * pitch * k[at];
+    for i in at + 1..n {
+        left[i] = left[i - 1] + pitch * k[i - 1];
+    }
+    for i in (0..at).rev() {
+        left[i] = left[i + 1] - pitch * k[i];
+    }
+    let edge = pad - gap / 2.0;
+    let (x0, x1) = (left[0] - edge, left[n - 1] + pitch * k[n - 1] + edge);
+    let cells = (0..n).map(|i| Cell { cx: left[i] + pitch * k[i] / 2.0 + shift(i), k: k[i] }).collect();
+    (cells, x0, x1)
 }
 
 /// Draws the dock into `pm` (cleared first; sized by [`dock_size`] for `items.len()`).
@@ -105,50 +220,113 @@ pub fn draw_dock(pm: &mut Pixmap, fonts: &mut Fonts, items: &[DockItem], layout:
     pm.fill(tiny_skia::Color::TRANSPARENT);
     let s = layout.scale.max(0.1);
     let size = dock_size(items.len(), layout.icon_px, s);
-    let (x, y, w, h) = size.plate;
+    let (_, y, _, h) = size.plate;
+    let (icon, pad, gap) = metrics(layout.icon_px, s);
+    let pitch = icon + gap;
+    let (cells, x0, x1) = cells(items.len(), &size, layout);
+    let w = x1 - x0;
     let sw = s.round().max(1.0);
-    if let Some(p) = rrect(x, y, w, h, px(RADIUS, s)) {
+    if let Some(p) = rrect(x0, y, w, h, px(RADIUS, s)) {
         fill(pm, &p, PLATE);
     }
-    if let Some(p) = rrect(x + sw / 2.0, y + sw / 2.0, w - sw, h - sw, px(RADIUS, s) - sw / 2.0) {
+    if let Some(p) = rrect(x0 + sw / 2.0, y + sw / 2.0, w - sw, h - sw, px(RADIUS, s) - sw / 2.0) {
         stroke(pm, &p, EDGE, sw);
     }
-    let icon = icon_side(layout.icon_px, s);
-    let (pad, gap) = (px(PAD, s), px(GAP, s));
-    let mut drawn = DockDrawn { hits: Vec::with_capacity(items.len()) };
-    for (i, item) in items.iter().enumerate() {
-        let ix = x + pad + i as f32 * (icon + gap);
-        let iy = y + pad;
-        // cells meet halfway between icons; the outer ones reach the plate's ends
-        let x0 = if i == 0 { x } else { ix - (gap / 2.0).floor() };
-        let x1 = if i + 1 == items.len() { x + w } else { ix + icon + (gap / 2.0).ceil() };
-        drawn.hits.push(((x0, y, x1 - x0, h), i));
-        let hovered = layout.hover == Some(i);
-        if item.focused || hovered {
-            let r = px(4.0, s);
-            if let Some(p) = rrect(ix - r, iy - r, icon + 2.0 * r, icon + 2.0 * r, px(12.0, s)) {
-                fill(pm, &p, if item.focused { FOCUS } else { HOVER });
+    // the icons stand on the resting icons' baseline
+    let base = y + pad + icon;
+    let dragged = layout.drag.map(|d| d.from);
+    let mut drawn = DockDrawn { hits: Vec::with_capacity(items.len()), input: size.plate };
+    let mut top = y;
+    for (i, (item, c)) in items.iter().zip(&cells).enumerate() {
+        let side = icon * c.k;
+        let (ix, iy) = (c.cx - side / 2.0, base - side);
+        top = top.min(iy);
+        let half = pitch * c.k / 2.0;
+        let cx0 = if i == 0 { x0 } else { (c.cx - half).floor() };
+        let cx1 = if i + 1 == items.len() { x1 } else { (c.cx + half).floor() };
+        drawn.hits.push(((cx0, iy.min(y), cx1 - cx0, y + h - iy.min(y)), i));
+        if dragged == Some(i) {
+            continue;
+        }
+        // the tile behind the focused app (or the one whose menu is open) belongs to the plate: it fades as the icon
+        // grows out of it, and the running dot still tells the focused app
+        let tile = if item.focused { FOCUS } else { HOVER };
+        let fade = 1.0 - ((c.k - 1.0) / (MAGNIFY - 1.0)).clamp(0.0, 1.0);
+        if (item.focused || layout.menu == Some(i)) && fade > 0.0 {
+            let r = px(4.0, s) * c.k;
+            if let Some(p) = rrect(ix - r, iy - r, side + 2.0 * r, side + 2.0 * r, px(12.0, s) * c.k) {
+                fill(pm, &p, tile.with_alpha(fade));
             }
         }
-        let lift = if hovered { px(LIFT, s) } else { 0.0 };
-        match &item.icon {
-            Some(i) => paint_icon(pm, i, ix, iy - lift, icon, 1.0),
-            None => chip(pm, fonts, &item.name, ix, iy - lift, icon, letter_color(&item.app_id)),
-        }
+        draw_icon(pm, fonts, item, ix, iy, side, 1.0);
         if item.running() {
             let r = (1.75 * s).max(1.0);
-            if let Some(p) = PathBuilder::from_circle(ix + icon / 2.0, y + h - pad / 2.0, r) {
+            if let Some(p) = PathBuilder::from_circle(c.cx, y + h - pad / 2.0, r) {
                 fill(pm, &p, TEXT.with_alpha(if item.focused { 1.0 } else { 0.7 }));
             }
         }
     }
-    if let Some(i) = layout.hover
-        && let Some(item) = items.get(i)
+    drawn.input = (x0.floor(), top.floor(), x1.ceil() - x0.floor(), y + h - top.floor());
+    for (i, (item, c)) in items.iter().zip(&cells).enumerate() {
+        if item.badge > 0 && dragged != Some(i) {
+            let side = icon * c.k;
+            badge(pm, fonts, item.badge, c.cx + side / 2.0, base - side, side);
+        }
+    }
+    if let Some(d) = layout.drag
+        && let Some(item) = items.get(d.from)
     {
-        let cx = x + pad + i as f32 * (icon + gap) + icon / 2.0;
-        tooltip(pm, fonts, &item.name, cx, y - px(TIP_GAP, s), s);
+        let side = (icon * DRAG_GROW).round();
+        let c0 = size.plate.0 + pad + icon / 2.0;
+        let cx = d.x.clamp(c0, c0 + items.len().saturating_sub(1) as f32 * pitch);
+        let (gx, gy) = (cx - side / 2.0, base - side - px(DRAG_LIFT, s));
+        lifted_shadow(pm, gx, gy, side, s);
+        draw_icon(pm, fonts, item, gx, gy, side, 0.96);
+    }
+    if let Some(i) = layout.hover.filter(|_| layout.drag.is_none() && layout.menu.is_none())
+        && let (Some(item), Some(c)) = (items.get(i), cells.get(i))
+    {
+        tooltip(pm, fonts, &item.name, c.cx, base - icon * c.k - px(TIP_GAP, s), s);
     }
     drawn
+}
+
+/// An item's icon, or its letter chip, in the square at (x, y).
+fn draw_icon(pm: &mut Pixmap, fonts: &mut Fonts, item: &DockItem, x: f32, y: f32, side: f32, opacity: f32) {
+    match &item.icon {
+        Some(i) => paint_icon(pm, i, x, y, side, opacity),
+        None => chip(pm, fonts, &item.name, x, y, side, letter_color(&item.app_id).with_alpha(opacity)),
+    }
+}
+
+/// The unread count `n` (99+ above 99) in a red pill over the top right corner of the icon whose top right is
+/// (right, top) and whose side is `side`.
+fn badge(pm: &mut Pixmap, fonts: &mut Fonts, n: u32, right: f32, top: f32, side: f32) {
+    let text = if n > 99 { "99+".to_string() } else { n.to_string() };
+    let h = (side * BADGE_H).round().max(8.0);
+    let tpx = h * 0.66;
+    let tw = fonts.measure(&text, tpx, Weight::Bold);
+    let w = (tw + h * 0.62).max(h).round();
+    let (x, y) = ((right + h * 0.3 - w).round(), (top - h * 0.3).round());
+    let ring = (h / 14.0).max(1.0);
+    if let Some(p) = rrect(x - ring, y - ring, w + 2.0 * ring, h + 2.0 * ring, h / 2.0 + ring) {
+        fill(pm, &p, BADGE_RING);
+    }
+    if let Some(p) = rrect(x, y, w, h, h / 2.0) {
+        fill(pm, &p, BADGE);
+    }
+    fonts.draw(pm, &text, x + (w - tw) / 2.0, baseline(y + h / 2.0, tpx), tpx, Weight::Bold, TEXT);
+}
+
+/// A soft shadow under a lifted icon: a few widening translucent layers, offset down.
+fn lifted_shadow(pm: &mut Pixmap, x: f32, y: f32, side: f32, s: f32) {
+    let drop = px(4.0, s);
+    for k in 1..=4 {
+        let e = k as f32 * px(1.5, s);
+        if let Some(p) = rrect(x - e, y + drop - e, side + 2.0 * e, side + 2.0 * e, side * 0.24 + e) {
+            fill(pm, &p, SHADOW);
+        }
+    }
 }
 
 /// The name in a small plate centred on `cx`, its bottom at `bottom`, kept inside the surface.
@@ -220,32 +398,40 @@ mod tests {
         DockItem { app_id: app_id.into(), name: app_id.into(), icon, pinned: true, focused, windows: windows.to_vec(), badge: 0 }
     }
 
+    fn hovered(at: f32, hover: Option<usize>) -> DockLayout<'static> {
+        DockLayout { hover, cursor: Some(at), magnify: 1.0, ..DockLayout::rest(40.0, 1.25) }
+    }
+
     #[test]
-    fn the_surface_holds_the_tooltip_room_the_plate_and_the_margin() {
+    fn the_surface_holds_the_room_to_magnify_the_tooltip_the_plate_and_the_margin() {
         let d = dock_size(4, 40.0, 1.25);
         // 4 icons of 50 px, 10 px pads and gaps
         assert_eq!(d.plate.2, 20.0 + 4.0 * 50.0 + 3.0 * 10.0);
         assert_eq!(d.plate.3, 70.0);
         assert_eq!(d.zone, 70 + 8, "plate + margin (6 × 1.25 rounded)");
         assert_eq!(d.h as f32, d.plate.1 + d.plate.3 + 8.0);
-        assert_eq!(d.plate.1, 40.0, "the tooltip room above: (26 + 6) × 1.25");
-        assert_eq!(d.w, 275, "at least the widest tooltip");
-        assert_eq!(d.plate.0, ((275.0 - 250.0) / 2.0f32).floor());
-        let big = dock_size(9, 40.0, 1.0);
-        assert_eq!((big.w as f32, big.plate.0), (big.plate.2, 0.0), "wider than a tooltip: the plate fills it");
+        assert_eq!(d.plate.1, 40.0 + 15.0, "the tooltip room, (26 + 6) × 1.25, over a 1.5× icon's rise above the pad");
+        assert_eq!(d.w, 250 + 2 * 90, "room on both sides for the plate to widen by 1.5 pitches");
+        assert_eq!(d.plate.0, 90.0);
+        assert_eq!(dock_size(1, 40.0, 1.0).w, 220, "at least the widest tooltip");
         assert_eq!(dock_size(1, 40.0, 1.2).plate.3, 48.0 + 2.0 * 10.0, "40 × 1.2 is 48, not 49");
         let none = dock_size(0, 40.0, 1.0);
         assert!(none.plate.2 > 0.0 && none.zone > 0);
+        assert_eq!(dock_icon(4, 40.0, 1.25, 2), (90.0 + 10.0 + 120.0, 55.0 + 10.0, 50.0, 50.0));
+        let c = |i: f32| 90.0 + 10.0 + 25.0 + i * 60.0;
+        assert_eq!((dock_slot(4, 40.0, 1.25, c(1.0) + 29.0), dock_slot(4, 40.0, 1.25, c(1.0) + 31.0)), (1, 2));
+        assert_eq!((dock_slot(4, 40.0, 1.25, -500.0), dock_slot(4, 40.0, 1.25, 1e6)), (0, 3));
     }
 
     #[test]
     fn cells_cover_the_plate_and_find_their_items() {
         let items = [item("kitty", &[1], true, None), item("firefox", &[], false, None), item("thunar", &[3], false, None)];
-        let mut pm = Pixmap::new(dock_size(3, 40.0, 1.25).w, dock_size(3, 40.0, 1.25).h).unwrap();
-        let mut fonts = Fonts::new(&[], &[]);
         let size = dock_size(3, 40.0, 1.25);
-        let d = draw_dock(&mut pm, &mut fonts, &items, &DockLayout { icon_px: 40.0, scale: 1.25, hover: Some(1) });
+        let mut pm = Pixmap::new(size.w, size.h).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        let d = draw_dock(&mut pm, &mut fonts, &items, &DockLayout { hover: Some(1), ..DockLayout::rest(40.0, 1.25) });
         assert_eq!(d.hits.len(), 3);
+        assert_eq!(d.input, size.plate, "at rest the plate takes the input");
         let (px, py, pw, ph) = size.plate;
         assert_eq!(d.hits[0].0.0, px);
         let last = d.hits[2].0;
@@ -254,7 +440,7 @@ mod tests {
             assert_eq!(pair[0].0.0 + pair[0].0.2, pair[1].0.0, "cells meet");
         }
         assert_eq!(d.at(px + pw / 2.0, py + ph / 2.0), Some(1));
-        assert_eq!(d.at(px + pw / 2.0, py - 5.0), None, "the tooltip room is not a cell");
+        assert_eq!(d.at(px + pw / 2.0, py - 5.0), None, "the room above is not a cell");
         // the running dot under kitty, none under firefox
         let dot_y = (py + ph - 5.0) as u32;
         let icon_cx = |i: usize| (px + 10.0 + i as f32 * 60.0 + 25.0) as u32;
@@ -271,29 +457,121 @@ mod tests {
         let items = [item("kitty", &[1], false, Some(icon))];
         let size = dock_size(1, 40.0, 1.25);
         let mut pm = Pixmap::new(size.w, size.h).unwrap();
-        draw_dock(&mut pm, &mut Fonts::new(&[], &[]), &items, &DockLayout { icon_px: 40.0, scale: 1.25, hover: None });
+        draw_dock(&mut pm, &mut Fonts::new(&[], &[]), &items, &DockLayout::rest(40.0, 1.25));
         let (ix, iy) = ((size.plate.0 + 10.0) as u32, (size.plate.1 + 10.0) as u32);
         // the sample's top-left pixel lands exactly on the icon's corner
         assert_eq!(pm.pixel(ix, iy + 25).unwrap(), testkit::sample_icon_pixel(0, 25));
     }
 
     #[test]
+    fn magnified_icons_grow_from_the_baseline_and_spread_from_the_cursor() {
+        let items: Vec<DockItem> = (0..7).map(|i| item(&format!("app{i}"), &[i], false, None)).collect();
+        let size = dock_size(7, 40.0, 1.25);
+        let mut pm = Pixmap::new(size.w, size.h).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        let (px, py, pw, ph) = size.plate;
+        let rest = draw_dock(&mut pm, &mut fonts, &items, &DockLayout::rest(40.0, 1.25));
+        let centre = |i: usize| px + 10.0 + 25.0 + i as f32 * 60.0;
+        let d = draw_dock(&mut pm, &mut fonts, &items, &hovered(centre(3), Some(3)));
+        let cell = |d: &DockDrawn, i: usize| d.hits[i].0;
+        // the hovered icon is 1.5× (75 px) tall, its bottom on the resting icons' baseline
+        assert_eq!(cell(&d, 3).1, py + 10.0 + 50.0 - 75.0);
+        assert!((cell(&d, 3).2 - 90.0).abs() <= 1.0, "its cell is 1.5 pitches wide: {:?}", cell(&d, 3));
+        let mid = |r: Rect| r.0 + r.2 / 2.0;
+        assert!((mid(cell(&d, 3)) - centre(3)).abs() <= 1.0, "the cursor's icon stays under it");
+        assert!(mid(cell(&d, 4)) - mid(cell(&d, 3)) > 60.0 && mid(cell(&d, 3)) - mid(cell(&d, 2)) > 60.0, "neighbours move out");
+        assert_eq!(cell(&d, 0).2, cell(&rest, 0).2, "three away: unchanged size");
+        // the plate widens by 1.5 pitches, evenly at the middle, and stays in the surface
+        assert!((d.input.2 - (pw + 90.0)).abs() <= 2.0, "{:?}", d.input);
+        assert!((px - d.input.0 - 45.0).abs() <= 1.0);
+        assert_eq!(d.input.1 + d.input.3, py + ph, "down to the plate's bottom");
+        assert_eq!(d.input.1, cell(&d, 3).1, "up to the tallest icon");
+        assert_eq!(d.at(centre(3), py + 1.0), Some(3));
+        assert_eq!(d.at(centre(3), py - 10.0), Some(3), "the magnified icon above the plate takes the pointer");
+        // at the dock's end the plate widens on the other side only, inside the surface
+        let end = draw_dock(&mut pm, &mut fonts, &items, &hovered(px + pw - 1.0, Some(6)));
+        assert!((end.input.0 + end.input.2 - (px + pw)).abs() <= 1.0, "the right end stays");
+        assert!(end.input.0 >= 0.0 && end.input.0 + end.input.2 <= size.w as f32);
+        assert!(end.input.1 >= 0.0);
+        // halfway in, everything is between rest and full
+        let half = draw_dock(&mut pm, &mut fonts, &items, &DockLayout { magnify: 0.5, ..hovered(centre(3), Some(3)) });
+        assert!(half.hits[3].0.1 < rest.hits[3].0.1.min(py) && half.hits[3].0.1 > cell(&d, 3).1);
+    }
+
+    #[test]
+    fn badges_sit_on_the_icons_corner_and_a_dragged_icon_leaves_its_slot() {
+        let mut items: Vec<DockItem> = (0..3).map(|i| item(&format!("app{i}"), &[i], false, None)).collect();
+        items[1].badge = 3;
+        let size = dock_size(3, 40.0, 1.25);
+        let mut pm = Pixmap::new(size.w, size.h).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        draw_dock(&mut pm, &mut fonts, &items, &DockLayout::rest(40.0, 1.25));
+        let icon = dock_icon(3, 40.0, 1.25, 1);
+        let red = |pm: &Pixmap, x: f32, y: f32| {
+            let p = pm.pixel(x as u32, y as u32).unwrap();
+            p.red() > 150 && p.green() < 60 && p.alpha() == 255
+        };
+        assert!(red(&pm, icon.0 + icon.2 - 4.0, icon.1 + 4.0), "the pill over the top right corner");
+        assert!(!red(&pm, icon.0 + 4.0, icon.1 + icon.3 - 4.0));
+        // dragging app1 to the end: its slot is empty, the ghost is lifted under the pointer
+        let shift = [0.0, 0.0, -1.0];
+        let x = dock_icon(3, 40.0, 1.25, 2).0 + 25.0;
+        let layout = DockLayout { shift: &shift, drag: Some(DockDrag { from: 1, x }), ..DockLayout::rest(40.0, 1.25) };
+        let d = draw_dock(&mut pm, &mut fonts, &items, &layout);
+        assert_eq!(d.hits.len(), 3);
+        let ghost_bottom = icon.1 + icon.3 - 10.0 * 1.25 - 2.0;
+        assert!(pm.pixel(x as u32, ghost_bottom as u32).unwrap().alpha() > 200, "the ghost");
+        assert!(pm.pixel((icon.0 + 25.0) as u32, (icon.1 + 25.0) as u32).unwrap().alpha() > 200, "app2 slid into app1's place");
+        let three = dock_icon(3, 40.0, 1.25, 2);
+        let under = pm.pixel((three.0 + 25.0) as u32, (three.1 + three.3 - 2.0) as u32).unwrap();
+        assert!(under.alpha() < 240, "the drop slot is open: only the plate there");
+    }
+
+    fn preview_items() -> Vec<DockItem> {
+        vec![
+            DockItem { badge: 2, ..item("kitty", &[4, 2], true, Some(testkit::sample_icon(50))) },
+            item("firefox", &[], false, None),
+            DockItem { badge: 128, ..item("org.telegram.desktop", &[7], false, None) },
+            item("org.xfce.thunar", &[7], false, None),
+            item("code", &[8], false, None),
+            DockItem { badge: 7, ..item("thunderbird", &[], false, None) },
+            DockItem { pinned: false, name: "mpv Media Player".into(), ..item("mpv", &[9], false, None) },
+        ]
+    }
+
+    #[test]
     fn preview() {
         let Some(mut fonts) = testkit::system_fonts() else { return };
+        let items = preview_items();
+        for (s, name) in [(1.25, "dock-1.25.png"), (1.0, "dock-1.0.png")] {
+            let size = dock_size(items.len(), 40.0, s);
+            let mut pm = Pixmap::new(size.w, size.h).unwrap();
+            draw_dock(&mut pm, &mut fonts, &items, &DockLayout { hover: Some(1), ..DockLayout::rest(40.0, s) });
+            testkit::shot(name, &pm);
+        }
         let s = 1.25;
-        let items = [
-            item("kitty", &[4, 2], true, Some(testkit::sample_icon(50))),
-            item("firefox", &[], false, None),
-            item("org.xfce.thunar", &[7], false, None),
-            DockItem { pinned: false, name: "mpv Media Player".into(), ..item("mpv", &[9], false, None) },
-        ];
         let size = dock_size(items.len(), 40.0, s);
         let mut pm = Pixmap::new(size.w, size.h).unwrap();
-        draw_dock(&mut pm, &mut fonts, &items, &DockLayout { icon_px: 40.0, scale: s, hover: Some(3) });
-        testkit::shot("dock-1.25.png", &pm);
-        let size = dock_size(items.len(), 40.0, 1.0);
-        let mut pm = Pixmap::new(size.w, size.h).unwrap();
-        draw_dock(&mut pm, &mut fonts, &items, &DockLayout { icon_px: 40.0, scale: 1.0, hover: Some(1) });
-        testkit::shot("dock-1.0.png", &pm);
+        let mid = dock_icon(items.len(), 40.0, s, 3);
+        draw_dock(&mut pm, &mut fonts, &items, &DockLayout { hover: Some(3), cursor: Some(mid.0 + 18.0), magnify: 1.0, ..DockLayout::rest(40.0, s) });
+        testkit::shot("dock-magnified-1.25.png", &pm);
+        let end = dock_icon(items.len(), 40.0, s, 0);
+        draw_dock(&mut pm, &mut fonts, &items, &DockLayout { hover: Some(0), cursor: Some(end.0 + 5.0), magnify: 1.0, ..DockLayout::rest(40.0, s) });
+        testkit::shot("dock-magnified-end-1.25.png", &pm);
+        let shift = [0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0];
+        let x = dock_icon(items.len(), 40.0, s, 3).0 + 30.0;
+        draw_dock(&mut pm, &mut fonts, &items, &DockLayout { shift: &shift, drag: Some(DockDrag { from: 1, x }), ..DockLayout::rest(40.0, s) });
+        testkit::shot("dock-drag-1.25.png", &pm);
+        // the menu as the dock opens it (Korean) above the plate, at rest
+        let menu = island_core::dock::menu(&items[0], island_core::i18n::Lang::Ko);
+        let (mw, mh) = crate::menu_size(&fonts, &menu, s);
+        let mut m = Pixmap::new(mw, mh).unwrap();
+        crate::draw_menu(&mut m, &mut fonts, &menu, &crate::MenuLayout { scale: s, hover: Some(2) });
+        draw_dock(&mut pm, &mut fonts, &items, &DockLayout { menu: Some(0), ..DockLayout::rest(40.0, s) });
+        let mut both = Pixmap::new(size.w.max(mw), size.h + mh).unwrap();
+        let ax = (dock_icon(items.len(), 40.0, s, 0).0 + 25.0 - mw as f32 / 2.0).max(0.0) as i32;
+        both.draw_pixmap(ax, 0, m.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        both.draw_pixmap(0, mh as i32 - size.plate.1 as i32 + (6.0 * s) as i32, pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        testkit::shot("dock-menu-1.25.png", &both);
     }
 }
