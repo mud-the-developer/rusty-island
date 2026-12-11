@@ -257,8 +257,12 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             next.media = snapshot.media;
             next.workspaces = if snapshot.workspaces.is_empty() { vec!["1".into()] } else { snapshot.workspaces };
             next.active_workspace = snapshot.active_workspace.min(next.workspaces.len() - 1);
-            let new: Vec<Note> =
-                if state.started { snapshot.notes.iter().filter(|n| !state.notes.iter().any(|o| o.id == n.id)).cloned().collect() } else { Vec::new() };
+            // new: no old note has its id and words (a notification replaced in place under its id is news again)
+            let new: Vec<Note> = if state.started {
+                snapshot.notes.iter().filter(|n| !state.notes.iter().any(|o| o.id == n.id && o.title == n.title && o.body == n.body)).cloned().collect()
+            } else {
+                Vec::new()
+            };
             next.notes = snapshot.notes;
             // a new track: the player drops down for a moment, unless a banner or the pointer is there already
             let track = |m: &Option<Media>| m.as_ref().map(|m| (m.title.clone(), m.artist.clone()));
@@ -556,6 +560,18 @@ mod tests {
         let (s, _) = reduce(&s, AppEvent::SnapshotUpdated { snapshot: snap(vec![note(1, "x")]), now_ms: 10 });
         assert_eq!((s.unread, s.fresh.len()), (0, 0));
         assert!(matches!(s.listing(), Listing::Center { total: 1, .. }));
+    }
+
+    #[test]
+    fn a_notification_replaced_under_its_id_is_news_and_swaps_its_banner_card() {
+        let (s, _) = arrive(vec![], vec![note(1, "downloading 10%")], 0);
+        let (s, fx) = reduce(&s, AppEvent::SnapshotUpdated { snapshot: snap(vec![note(1, "downloading 90%")]), now_ms: 1_000 });
+        let Listing::Banner { notes, more: 0 } = s.listing() else { panic!("{:?}", s.listing()) };
+        assert_eq!((notes.len(), notes[0].title.as_str()), (1, "downloading 90%"));
+        assert_eq!(s.auto_open_until_ms, Some(1_000 + NOTIFICATION_OPEN_MS));
+        assert_eq!(fx, vec![Effect::DismissNotification { id: 1, delay_ms: NOTIFICATION_DISMISS_DELAY_MS, auto: true }]);
+        let (_, fx) = reduce(&s, AppEvent::SnapshotUpdated { snapshot: snap(vec![note(1, "downloading 90%")]), now_ms: 2_000 });
+        assert!(fx.is_empty(), "the same words again are not news");
     }
 
     #[test]
