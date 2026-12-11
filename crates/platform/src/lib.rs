@@ -160,6 +160,13 @@ impl Island {
             AppEvent::ScrollDown { now_ms }
         }
     }
+
+    /// The pill's rectangle on the surface (x, y, w, h) in the last frame; None before the first.
+    #[must_use]
+    pub fn pill_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let r = self.drawn.rect;
+        (r.2 > 0.0 && r.3 > 0.0).then_some(r)
+    }
 }
 
 fn canvas(scale: f32) -> Pixmap {
@@ -175,24 +182,19 @@ fn canvas_h(scale: f32, h: f32) -> u32 {
     if need <= min { min } else { need.div_ceil(64) * 64 }
 }
 
-/// The fonts to try, regular and bold chains: a Latin UI face, then a Korean one.
+/// The fonts to try, regular and bold chains: a Latin UI face, then a Korean one, then symbols. On Linux the
+/// configured family comes first through `linux::fonts::resolve`; this is its default.
 #[must_use]
 pub fn default_fonts() -> (Vec<FontSpec>, Vec<FontSpec>) {
-    let spec = |p: std::path::PathBuf, index| FontSpec { path: p, index };
     #[cfg(windows)]
     {
         let dir = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
-        let f = |n: &str| spec(dir.join(n), 0);
+        let f = |n: &str| FontSpec { path: dir.join(n), index: 0 };
         (vec![f("segoeui.ttf"), f("malgun.ttf"), f("seguisym.ttf")], vec![f("segoeuib.ttf"), f("malgunbd.ttf"), f("seguisym.ttf")])
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        // Arch's noto-fonts and noto-fonts-cjk (KR is face 1 of the collection); the Linux backend asks fontconfig
-        let f = |p: &str, i| spec(p.into(), i);
-        (
-            vec![f("/usr/share/fonts/noto/NotoSans-Regular.ttf", 0), f("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 1)],
-            vec![f("/usr/share/fonts/noto/NotoSans-Bold.ttf", 0), f("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 1)],
-        )
+        linux::fonts::resolve(None)
     }
 }
 
