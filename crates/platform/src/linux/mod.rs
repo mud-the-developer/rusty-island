@@ -1,16 +1,24 @@
 //! The Linux backend (niri and other wlroots-style compositors): one layer-shell surface at the top centre of an
 //! output, frames drawn only while the pill moves, and reader threads for niri, notifications and MPRIS (`desk`).
 
+pub mod audio;
 pub mod cli;
+pub mod clock;
 pub mod desk;
 pub mod desktop;
 pub mod fonts;
 pub mod icons;
+pub mod ime;
 pub mod mpris;
+pub mod net;
 pub mod niri;
 pub mod notes;
 pub mod notify;
+pub mod power;
 pub mod scale;
+pub mod svgicon;
+pub mod tray;
+pub mod ue;
 
 use self::{
     desk::{Control, Desk, DeskCtl, DeskMsg, MediaOp, Reason, StartError},
@@ -110,7 +118,8 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
     let last = desk.snapshot();
     island.event(AppEvent::SnapshotUpdated { snapshot: last.clone(), now_ms: 0 });
     let (tx, rx) = channel::channel();
-    let ctl = match DeskCtl::start(tx) {
+    // E: also start the bar's readers (with `[bar] enabled`); their parts land in `desk` and `apply` says so
+    let ctl = match DeskCtl::start(tx, &island.config) {
         Ok(ctl) => ctl,
         Err(StartError::NameTaken { owner }) => {
             eprintln!("rusty-island: the bus name is taken ({owner}); stop the other notification server (mako?) or island first");
@@ -366,7 +375,8 @@ impl App {
                         }
                     }
                 }
-                if self.desk.apply(part) {
+                // E: redraw the bar / dock on `.bar` / `.dock`; take `TrayMenu` above for the popup
+                if self.desk.apply(part).island {
                     self.publish();
                 }
             }

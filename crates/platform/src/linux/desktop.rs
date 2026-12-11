@@ -1,5 +1,7 @@
 //! `.desktop` files: an app id or desktop-entry name to the name people call the app and its icon.
 
+use super::desk::DeskMsg;
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -54,6 +56,20 @@ pub fn entry(id: &str) -> Option<Arc<Entry>> {
 #[must_use]
 pub fn name(id: &str) -> String {
     entry(id).and_then(|e| e.name.clone()).unwrap_or_else(|| id.to_string())
+}
+
+/// The command line of app `id`'s `.desktop` `Exec=`, split into arguments with the field codes (`%f`, `%U`, …)
+/// removed; None when there is no entry or no `Exec=`. For niri's `Spawn`.
+#[must_use]
+pub fn exec_argv(id: &str) -> Option<Vec<String>> {
+    let _ = id; // contract stub: C2
+    None
+}
+
+/// Resolves each of `app_ids` to its [`island_core::dock::AppLook`] (`Name=`, `Icon=` through the icon theme at `px`, PNG or SVG) on a
+/// short thread, and sends them as one [`DeskMsg::DockIcons`].
+pub(super) fn looks(app_ids: Vec<String>, px: u32, tx: Sender<DeskMsg>) {
+    let _ = (app_ids, px, tx); // contract stub: C2
 }
 
 /// `<dir>/applications/<id>.desktop` in the first of `dirs` that has it, the file name compared without case.

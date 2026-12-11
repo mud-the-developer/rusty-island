@@ -1,10 +1,19 @@
-//! What the island shows on Linux and how its effects reach the desktop: the contract between the Wayland side
-//! (`mod.rs`, the main thread) and the readers (niri, the notification server, MPRIS), which run on their own threads
-//! and send [`DeskMsg`] into the main loop's channel. The main thread folds them into a [`Desk`] and hands the island a
-//! [`Snapshot`]; effects go back out through [`DeskCtl`], which never blocks.
+//! What the island, the bar and the dock show on Linux and how their effects reach the desktop: the contract between
+//! the Wayland side (`mod.rs`, the main thread) and the readers (niri, the notification server, MPRIS, and for the bar
+//! UPower, NetworkManager, PipeWire, fcitx5, the tray, the clock and the UE dashboard), which run on their own threads
+//! and send [`DeskMsg`] into the main loop's channel. The main thread folds them into a [`Desk`] and hands the island
+//! a [`Snapshot`], the bar a [`BarState`] and the dock its [`DockItem`]s; effects go back out through [`DeskCtl`],
+//! which never blocks.
 
-use island_core::{Media, Note, Snapshot};
+use island_core::{
+    Media, Note, Snapshot,
+    bar::{BarState, Battery, Ime, LocalTime, Net, TrayItem, TrayKey, Ue, Volume, Workspace},
+    config::Config,
+    dock::{self, AppLook, DockItem, NiriWindow},
+    menu::MenuItem,
+};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
+use std::collections::HashMap;
 
 /// A message from a reader thread to the main thread.
 #[derive(Debug, Clone)]
@@ -19,6 +28,77 @@ pub enum DeskMsg {
     Expire { id: u64, after_ms: u64 },
     /// The control interface was called (`rusty-island dismiss` / `clear`).
     Control(Control),
+    /// UPower's battery changed (None: no battery, or UPower absent). From `power.rs`.
+    Power(Option<Battery>),
+    /// The Wi-Fi link changed (None: NetworkManager absent or no Wi-Fi device). From `net.rs`.
+    Net(Option<Net>),
+    /// The default sink's volume or mute changed (None: no sink, or pactl/wpctl absent). From `audio.rs`.
+    Audio(Option<Volume>),
+    /// fcitx5's input method changed (None: fcitx5 absent). From `ime.rs`.
+    Ime(Option<Ime>),
+    /// A new minute began. From `clock.rs`.
+    Clock(LocalTime),
+    /// The UE dashboard's status changed (None: unreachable or empty). From `ue.rs`.
+    Ue(Option<Ue>),
+    /// A tray item came, changed or went. From `tray.rs`.
+    Tray(TrayEvent),
+    /// The menu [`DeskCtl::tray_menu`] asked for, read. Not a part: the main thread opens the popup with it.
+    TrayMenu(TrayKey, Vec<MenuItem>),
+    /// niri's windows (every output) and the focused one, when either changed. From `niri.rs`.
+    Windows(Vec<NiriWindow>, Option<u64>),
+    /// Names and icons for the dock that [`DeskCtl::request_dock_icons`] asked for. From `desktop.rs`.
+    DockIcons(Vec<AppLook>),
+}
+
+/// A tray change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayEvent {
+    /// An item registered (added at the end) or changed (replaced in place), by its key.
+    Set(TrayItem),
+    /// The item went away (its owner left the bus, or it became `Passive`).
+    Remove(TrayKey),
+    /// The tray is gone (the watcher lost its name): every item goes.
+    Clear,
+}
+
+/// What the ime reader hears from the tray reader (R4), through the [`std::sync::mpsc::Sender`] that
+/// [`super::ime::Ime::hint`] gives out: fcitx5 has no change signal of its own, but its tray item has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImeHint {
+    /// The Fcitx tray item (`Id` "Fcitx") sent `NewIcon` or `NewToolTip`: read `CurrentInputMethod` now.
+    Changed,
+    /// The Fcitx tray item registered (true) or went away (false). The 10 s poll runs only while there is none.
+    Fcitx(bool),
+}
+
+/// The volume item's actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeOp {
+    ToggleMute,
+    /// +5 % (capped at 100 %).
+    Up,
+    /// −5 %.
+    Down,
+}
+
+/// Which tray click [`DeskCtl::tray_activate`] carries out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClick {
+    /// Left: `Activate(x, y)`.
+    Primary,
+    /// Middle: `SecondaryActivate(x, y)`.
+    Secondary,
+}
+
+/// Which of the main thread's views a [`DeskMsg`] may have changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// [`Desk::snapshot`].
+    pub island: bool,
+    /// [`Desk::bar`].
+    pub bar: bool,
+    /// [`Desk::dock`].
+    pub dock: bool,
 }
 
 /// What `rusty-island dismiss` / `clear` ask for. The main thread runs them through the reducer.
@@ -89,22 +169,72 @@ pub struct Desk {
     pub media: Option<Media>,
     /// The island's output (connector name), once the Wayland side knows it.
     pub output: Option<String>,
+    /// The dock's pins (`[dock] pins`), set by the main thread at start.
+    pub pins: Vec<String>,
+    /// The readers' bar parts; its `workspaces` and `app` stay empty ([`Desk::bar`] fills them from `niri`).
+    pub parts: BarState,
+    /// niri's windows and the focused one.
+    pub windows: Vec<NiriWindow>,
+    pub focused_window: Option<u64>,
+    /// The dock's names and icons, by app id in lower case.
+    pub looks: HashMap<String, AppLook>,
 }
 
 impl Desk {
-    /// Takes in a reader's part. True when the snapshot may have changed. `Expire` and `Control` are not parts:
-    /// the main thread handles them and this returns false.
-    pub fn apply(&mut self, msg: DeskMsg) -> bool {
+    /// Takes in a reader's part and says which views may have changed. `Expire`, `Control` and `TrayMenu` are not
+    /// parts: the main thread handles them and this changes nothing.
+    pub fn apply(&mut self, msg: DeskMsg) -> Changed {
         fn swap<T: PartialEq>(old: &mut T, new: T) -> bool {
             let changed = *old != new;
             *old = new;
             changed
         }
+        let island = |c| Changed { island: c, ..Changed::default() };
+        let bar = |c| Changed { bar: c, ..Changed::default() };
+        let dock = |c| Changed { dock: c, ..Changed::default() };
+        let p = &mut self.parts;
         match msg {
-            DeskMsg::Niri(n) => swap(&mut self.niri, n),
-            DeskMsg::Notes(n) => swap(&mut self.notes, n),
-            DeskMsg::Media(m) => swap(&mut self.media, m),
-            DeskMsg::Expire { .. } | DeskMsg::Control(_) => false,
+            DeskMsg::Niri(n) => {
+                let c = swap(&mut self.niri, n);
+                Changed { island: c, bar: c, dock: false }
+            }
+            DeskMsg::Notes(n) => island(swap(&mut self.notes, n)),
+            DeskMsg::Media(m) => island(swap(&mut self.media, m)),
+            DeskMsg::Power(b) => bar(swap(&mut p.battery, b)),
+            DeskMsg::Net(n) => bar(swap(&mut p.net, n)),
+            DeskMsg::Audio(v) => bar(swap(&mut p.volume, v)),
+            DeskMsg::Ime(i) => bar(swap(&mut p.ime, i)),
+            DeskMsg::Clock(t) => bar(swap(&mut p.clock, Some(t))),
+            DeskMsg::Ue(u) => bar(swap(&mut p.ue, u)),
+            DeskMsg::Tray(TrayEvent::Set(item)) => bar(match p.tray.iter_mut().find(|i| i.key == item.key) {
+                Some(old) => swap(old, item),
+                None => {
+                    p.tray.push(item);
+                    true
+                }
+            }),
+            DeskMsg::Tray(TrayEvent::Remove(key)) => {
+                let n = p.tray.len();
+                p.tray.retain(|i| i.key != key);
+                bar(p.tray.len() != n)
+            }
+            DeskMsg::Tray(TrayEvent::Clear) => bar(!std::mem::take(&mut p.tray).is_empty()),
+            DeskMsg::Windows(w, f) => {
+                let c = swap(&mut self.windows, w);
+                dock(swap(&mut self.focused_window, f) | c)
+            }
+            DeskMsg::DockIcons(looks) => {
+                let mut c = false;
+                for l in looks {
+                    let key = l.app_id.to_lowercase();
+                    if self.looks.get(&key) != Some(&l) {
+                        self.looks.insert(key, l);
+                        c = true;
+                    }
+                }
+                dock(c)
+            }
+            DeskMsg::Expire { .. } | DeskMsg::Control(_) | DeskMsg::TrayMenu(..) => Changed::default(),
         }
     }
 
@@ -114,7 +244,7 @@ impl Desk {
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         let ws = self.here();
-        let mut workspaces: Vec<String> = ws.iter().map(|w| w.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| w.idx.to_string())).collect();
+        let mut workspaces: Vec<String> = ws.iter().map(|w| label(w)).collect();
         // while the output is unknown several are active (one per output): the focused one then
         let active = ws.iter().position(|w| w.is_active && w.is_focused).or_else(|| ws.iter().position(|w| w.is_active)).unwrap_or(0);
         if workspaces.is_empty() {
@@ -128,6 +258,20 @@ impl Desk {
             workspaces,
             active_workspace: active,
         }
+    }
+
+    /// The bar's state: the readers' parts, the workspaces of the island's output (every one while it is unknown)
+    /// sorted by `idx`, and the focused app's name.
+    #[must_use]
+    pub fn bar(&self) -> BarState {
+        let workspaces = self.here().into_iter().map(|w| Workspace { id: w.id, label: label(w), active: w.is_active }).collect();
+        BarState { workspaces, app: self.niri.app.clone(), ..self.parts.clone() }
+    }
+
+    /// The dock's items: [`dock::fold`] of the pins, niri's windows and the looks resolved so far.
+    #[must_use]
+    pub fn dock(&self) -> Vec<DockItem> {
+        dock::fold(&self.pins, &self.windows, self.focused_window, &self.looks)
     }
 
     /// The wheel's workspace switch, aimed at the island's output. None when there is nowhere to go.
@@ -150,6 +294,11 @@ impl Desk {
     }
 }
 
+/// A workspace's name, else its index.
+fn label(w: &NiriWorkspace) -> String {
+    w.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| w.idx.to_string())
+}
+
 /// Why the readers could not start.
 #[derive(Debug)]
 pub enum StartError {
@@ -165,20 +314,45 @@ pub struct DeskCtl {
     conn: zbus::blocking::Connection,
     /// The chosen MPRIS player's bus name, kept by the MPRIS reader.
     player: std::sync::Arc<std::sync::Mutex<String>>,
+    /// For the replies that come back as messages ([`DeskMsg::DockIcons`]).
+    tx: Sender<DeskMsg>,
+    /// The bar's readers that take actions; None while the bar is off. The audio reader's child goes with it.
+    _audio: Option<super::audio::Audio>,
+    ime: Option<super::ime::Ime>,
+    /// None also when another process owns the watcher name.
+    tray: Option<super::tray::Tray>,
 }
 
 impl DeskCtl {
     /// Starts the readers: the notification server (owns `org.freedesktop.Notifications` and `dev.mud.RustyIsland`),
-    /// the niri reader and the MPRIS reader. Each sends its parts to `tx`. Call after the first (empty) snapshot.
-    pub fn start(tx: Sender<DeskMsg>) -> Result<Self, StartError> {
+    /// the niri reader and the MPRIS reader; with `[bar] enabled` also the clock, UPower and NetworkManager (one
+    /// system bus connection), audio, fcitx5, tray and UE readers. Each sends its parts to `tx`. Call after the first
+    /// (empty) snapshot.
+    pub fn start(tx: Sender<DeskMsg>, config: &Config) -> Result<Self, StartError> {
         // a player that hangs must not hang the reader
         let conn = zbus::blocking::connection::Builder::session()
             .and_then(|b| b.method_timeout(std::time::Duration::from_secs(3)).build())
             .map_err(|e| StartError::Bus(e.to_string()))?;
         let notify = super::notify::Server::start(&conn, tx.clone())?;
         super::niri::spawn(tx.clone());
-        let player = super::mpris::spawn(conn.clone(), tx);
-        Ok(Self { notify, conn, player })
+        let player = super::mpris::spawn(conn.clone(), tx.clone());
+        let (mut audio, mut ime, mut tray) = (None, None, None);
+        if config.bar.enabled {
+            super::clock::spawn(tx.clone());
+            match zbus::blocking::connection::Builder::system().and_then(|b| b.method_timeout(std::time::Duration::from_secs(3)).build()) {
+                Ok(sys) => {
+                    super::power::spawn(sys.clone(), tx.clone());
+                    super::net::spawn(sys, tx.clone());
+                }
+                Err(e) => eprintln!("rusty-island: the system bus: {e}; no battery or Wi-Fi"),
+            }
+            audio = Some(super::audio::spawn(tx.clone()));
+            let i = super::ime::spawn(conn.clone(), tx.clone());
+            tray = super::tray::start(&conn, tx.clone(), i.hint());
+            ime = Some(i);
+            super::ue::spawn(config.ue.url.clone(), tx.clone());
+        }
+        Ok(Self { notify, conn, player, tx, _audio: audio, ime, tray })
     }
 
     /// A notification card was clicked: send `ActivationToken(id, token)` when there is one, then
@@ -213,6 +387,69 @@ impl DeskCtl {
     /// A workspace switch, carried out on a short thread.
     pub fn workspace(&self, action: WorkspaceAction) {
         super::niri::workspace_action(action);
+    }
+
+    /// The volume item's click or wheel, carried out on a short thread.
+    pub fn volume(&self, op: VolumeOp) {
+        super::audio::act(op);
+    }
+
+    /// Switches fcitx5 between its input methods (`Toggle`), then the ime reader reads the new one.
+    pub fn ime_toggle(&self) {
+        if let Some(ime) = &self.ime {
+            ime.toggle();
+        }
+    }
+
+    /// A left or middle click on tray item `key`: `Activate` / `SecondaryActivate` at (`x`, `y`) in output
+    /// coordinates. For an `item_is_menu` item a left click is [`DeskCtl::tray_menu`] instead (the caller's choice).
+    pub fn tray_activate(&self, key: &TrayKey, kind: TrayClick, x: i32, y: i32) {
+        if let Some(tray) = &self.tray {
+            tray.activate(key, kind, x, y);
+        }
+    }
+
+    /// Opens tray item `key`'s menu: its dbusmenu layout comes back as [`DeskMsg::TrayMenu`]; an item without a
+    /// menu gets `ContextMenu(x, y)` instead and nothing comes back.
+    pub fn tray_menu(&self, key: &TrayKey, x: i32, y: i32) {
+        if let Some(tray) = &self.tray {
+            tray.menu(key, x, y);
+        }
+    }
+
+    /// Menu item `id` of tray item `key` was clicked: `Event(id, "clicked")`.
+    pub fn tray_menu_event(&self, key: &TrayKey, id: i32) {
+        if let Some(tray) = &self.tray {
+            tray.menu_event(key, id);
+        }
+    }
+
+    /// The popup of tray item `key`'s menu closed (after an action or not): `Event(0, "closed")`.
+    pub fn tray_menu_closed(&self, key: &TrayKey) {
+        if let Some(tray) = &self.tray {
+            tray.menu_closed(key);
+        }
+    }
+
+    /// Focuses niri window `id` (a dock click on a running app; [`dock::click_target`] picks it), on a short thread.
+    pub fn dock_focus(&self, id: u64) {
+        super::niri::focus_window(id);
+    }
+
+    /// Launches `app_id` from its `.desktop` `Exec=` through niri's `Spawn`, on a short thread.
+    pub fn dock_launch(&self, app_id: &str) {
+        super::niri::launch(app_id.to_string());
+    }
+
+    /// Opens `url` with `xdg-open` through niri's `Spawn` (the UE item's click), on a short thread.
+    pub fn open_url(&self, url: &str) {
+        super::niri::spawn_command(vec!["xdg-open".into(), url.into()]);
+    }
+
+    /// Resolves the names and icons (at `px`, physical) of `app_ids` off the main thread; they come back as one
+    /// [`DeskMsg::DockIcons`]. Ask for new app ids and again for all when the dock's scale changes.
+    pub fn request_dock_icons(&self, app_ids: Vec<String>, px: u32) {
+        super::desktop::looks(app_ids, px, self.tx.clone());
     }
 
     /// `--demo`: sends a made-up notification to this island through the session bus, on a short thread.
@@ -277,14 +514,48 @@ mod tests {
     }
 
     #[test]
-    fn parts_report_whether_they_changed() {
+    fn parts_report_which_views_changed() {
         let mut d = Desk::default();
-        assert!(!d.apply(DeskMsg::Notes(Vec::new())));
-        assert!(d.apply(DeskMsg::Media(Some(Media::default()))));
-        assert!(!d.apply(DeskMsg::Media(Some(Media::default()))));
-        assert!(d.apply(DeskMsg::Niri(NiriState { title: "t".into(), ..NiriState::default() })));
-        assert!(!d.apply(DeskMsg::Expire { id: 1, after_ms: 5 }));
-        assert!(!d.apply(DeskMsg::Control(Control::Clear)));
+        let island = Changed { island: true, ..Changed::default() };
+        assert_eq!(d.apply(DeskMsg::Notes(Vec::new())), Changed::default());
+        assert_eq!(d.apply(DeskMsg::Media(Some(Media::default()))), island);
+        assert_eq!(d.apply(DeskMsg::Media(Some(Media::default()))), Changed::default());
+        assert_eq!(d.apply(DeskMsg::Niri(NiriState { title: "t".into(), ..NiriState::default() })), Changed { bar: true, ..island });
+        assert_eq!(d.apply(DeskMsg::Expire { id: 1, after_ms: 5 }), Changed::default());
+        assert_eq!(d.apply(DeskMsg::Control(Control::Clear)), Changed::default());
         assert_eq!(d.snapshot().title, "t");
+        let w = NiriWindow { id: 7, app_id: "kitty".into(), ..NiriWindow::default() };
+        assert_eq!(d.apply(DeskMsg::Windows(vec![w.clone()], Some(7))), Changed { dock: true, ..Changed::default() });
+        assert_eq!(d.apply(DeskMsg::Windows(vec![w], Some(7))), Changed::default());
+        let look = AppLook { app_id: "Kitty".into(), name: "kitty".into(), icon: None };
+        assert!(d.apply(DeskMsg::DockIcons(vec![look.clone()])).dock);
+        assert!(!d.apply(DeskMsg::DockIcons(vec![look.clone()])).dock);
+        assert_eq!(d.looks.get("kitty"), Some(&look), "keyed by the app id in lower case");
+    }
+
+    #[test]
+    fn the_tray_keeps_registration_order_and_replaces_in_place() {
+        let item = |s: &str, title: &str| TrayItem {
+            key: TrayKey { service: s.into(), path: "/StatusNotifierItem".into() },
+            title: title.into(),
+            ..TrayItem::default()
+        };
+        let mut d = Desk::default();
+        assert!(d.apply(DeskMsg::Tray(TrayEvent::Set(item(":1.5", "a")))).bar);
+        assert!(d.apply(DeskMsg::Tray(TrayEvent::Set(item(":1.9", "b")))).bar);
+        assert!(!d.apply(DeskMsg::Tray(TrayEvent::Set(item(":1.5", "a")))).bar);
+        assert!(d.apply(DeskMsg::Tray(TrayEvent::Set(item(":1.5", "a2")))).bar);
+        assert_eq!(d.bar().tray.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["a2", "b"]);
+        assert!(d.apply(DeskMsg::Tray(TrayEvent::Remove(item(":1.5", "").key))).bar);
+        assert!(!d.apply(DeskMsg::Tray(TrayEvent::Remove(item(":1.5", "").key))).bar);
+        assert!(d.apply(DeskMsg::Tray(TrayEvent::Clear)).bar);
+        assert!(d.bar().tray.is_empty());
+    }
+
+    #[test]
+    fn the_bar_has_the_workspaces_of_the_islands_output_with_their_ids() {
+        let b = two_outputs(Some("eDP-1")).bar();
+        let ws: Vec<(u64, &str, bool)> = b.workspaces.iter().map(|w| (w.id, w.label.as_str(), w.active)).collect();
+        assert_eq!(ws, [(1, "1", false), (2, "2", true), (3, "mail", false)]);
     }
 }

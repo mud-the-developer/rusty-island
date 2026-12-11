@@ -12,6 +12,10 @@ island-core.workspace = true
 island-draw.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# the bar's clock: local time from the system's time zone
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# SVG app and tray icons (no text, raster images or svgz); the same tiny-skia as island-draw
+resvg = { version = "=0.45.1", default-features = false }
 serde_json.workspace = true
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop"] }
 wayland-client = "0.31"

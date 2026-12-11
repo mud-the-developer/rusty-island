@@ -120,8 +120,12 @@ fn regular(path: &Path) -> Option<Metadata> {
     (m.is_file() && m.len() <= MAX_FILE).then_some(m)
 }
 
-/// A PNG or JPEG file, its size checked from the header before decoding, at most `max` px.
+/// A PNG or JPEG file, its size checked from the header before decoding, at most `max` px; an `.svg` file goes to
+/// [`super::svgicon`].
 fn load(path: &Path, max: u32) -> Option<Icon> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+        return super::svgicon::load(path, max);
+    }
     regular(path)?;
     let mut bytes = Vec::new();
     File::open(path).ok()?.take(MAX_FILE).read_to_end(&mut bytes).ok()?;

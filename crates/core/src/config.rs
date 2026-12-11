@@ -11,6 +11,38 @@ pub struct Config {
     pub island: Island,
     pub agent: Agent,
     pub companion: Companion,
+    /// Linux: the top bar. Parsed but unused on Windows.
+    pub bar: Bar,
+    /// Linux: the dock. Parsed but unused on Windows.
+    pub dock: Dock,
+    /// Linux: the UE DM dashboard the bar shows. Parsed but unused on Windows.
+    pub ue: Ue,
+}
+
+/// Linux: the top bar across the island's output (workspaces, app, tray, status items, clock).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Bar {
+    pub enabled: bool,
+}
+
+/// Linux: the dock at the bottom centre of the island's output.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Dock {
+    pub enabled: bool,
+    /// The pinned apps in order, by app id (niri's `app_id`, also the `.desktop` file's name), compared without case.
+    pub pins: Vec<String>,
+    /// The icons' size in pixels at 100 %.
+    pub icon_px: u32,
+}
+
+/// Linux: the ue2-gui dashboard whose `status` the bar shows.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Ue {
+    /// The dashboard's base URL (`http://host:port`); empty hides the item.
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -111,13 +143,39 @@ pub struct Agent {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { language: "auto".into(), island: Island::default(), agent: Agent::default(), companion: Companion::default() }
+        Self {
+            language: "auto".into(),
+            island: Island::default(),
+            agent: Agent::default(),
+            companion: Companion::default(),
+            bar: Bar::default(),
+            dock: Dock::default(),
+            ue: Ue::default(),
+        }
     }
 }
 
 impl Default for Island {
     fn default() -> Self {
         Self { top: 0, dismiss_shown: None, font_px: 13.0, scale: None, output: None, font: None }
+    }
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Default for Dock {
+    fn default() -> Self {
+        Self { enabled: true, pins: ["kitty", "firefox", "thunar"].map(String::from).to_vec(), icon_px: 40 }
+    }
+}
+
+impl Default for Ue {
+    fn default() -> Self {
+        Self { url: "http://127.0.0.1:8790".into() }
     }
 }
 
@@ -174,6 +232,18 @@ fps = 20
         assert_eq!(a.done.fps, 20.0);
         assert!(a.idle.looped);
         assert_eq!(Art::parse("broken =").size, 128.0);
+    }
+
+    #[test]
+    fn bar_dock_and_ue_default_on_and_take_their_keys() {
+        let d = Config::default();
+        assert!(d.bar.enabled && d.dock.enabled);
+        assert_eq!(d.dock.pins, ["kitty", "firefox", "thunar"]);
+        assert_eq!((d.dock.icon_px, d.ue.url.as_str()), (40, "http://127.0.0.1:8790"));
+        let c = Config::parse("[bar]\nenabled = false\n[dock]\npins = [\"foot\"]\n[ue]\nurl = \"\"\n").unwrap();
+        assert!(!c.bar.enabled);
+        assert_eq!((c.dock.enabled, c.dock.pins.as_slice(), c.dock.icon_px), (true, ["foot".to_string()].as_slice(), 40));
+        assert_eq!(c.ue.url, "");
     }
 
     #[test]

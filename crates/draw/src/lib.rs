@@ -1,14 +1,20 @@
 //! rusty-island's renderer: tiny-skia shapes and ab_glyph text into a premultiplied RGBA pixmap. The platforms only
 //! copy the pixels to their surface (a layered window on Windows, a wl_shm buffer on Wayland), so both look the same.
 
+mod bar;
 mod companion;
 mod dashboard;
+mod dock;
 mod island;
+mod menu;
 mod text;
 
+pub use bar::{BarDrawn, BarLayout, draw_bar};
 pub use companion::{Bubble, CompanionView, Hits, Look, Sprites, body_origin, companion_size, draw_companion, pose};
 pub use dashboard::{DashHits, DashView, ago, dashboard_size, draw_dashboard};
+pub use dock::{DockDrawn, DockLayout, DockSize, dock_size, draw_dock};
 pub use island::{Accent, Drawn, IslandView, PLAYER, Rect, SHOULDER, draw_island, inside, open_height, shows_player, shrink};
+pub use menu::{MenuDrawn, MenuLayout, draw_menu, menu_size};
 pub use text::{FontSpec, Fonts, Weight};
 pub use tiny_skia::{Color, IntSize, Pixmap};
 

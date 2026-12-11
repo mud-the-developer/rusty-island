@@ -216,6 +216,25 @@ pub(super) fn focus_app(names: Vec<String>) {
     });
 }
 
+/// Focuses window `id` (the dock's click), on a short thread.
+pub(super) fn focus_window(id: u64) {
+    short("niri-focus", move || action(json!({ "FocusWindow": { "id": id } })));
+}
+
+/// Launches app `app_id` from its `.desktop` `Exec=` through niri's `Spawn` (never a child of the island), on a short
+/// thread.
+pub(super) fn launch(app_id: String) {
+    short("niri-spawn", move || {
+        let argv = super::desktop::exec_argv(&app_id).ok_or_else(|| format!("no Exec= for {app_id}"))?;
+        action(json!({ "Spawn": { "command": argv } }))
+    });
+}
+
+/// Runs `argv` through niri's `Spawn` (never a child of the island), on a short thread.
+pub(super) fn spawn_command(argv: Vec<String>) {
+    short("niri-spawn", move || action(json!({ "Spawn": { "command": argv } })));
+}
+
 fn short(name: &str, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
     let name = name.to_string();
     let label = name.clone();

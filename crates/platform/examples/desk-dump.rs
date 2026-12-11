@@ -24,7 +24,7 @@ fn main() {
         return;
     }
     let (tx, rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
-    let ctl = match DeskCtl::start(tx) {
+    let ctl = match DeskCtl::start(tx, &island_core::config::Config::default()) {
         Ok(c) => c,
         Err(StartError::NameTaken { owner }) => {
             eprintln!("taken: {owner}");
@@ -98,7 +98,7 @@ fn main() {
                 }
             }
             part => {
-                if !desk.apply(part) {
+                if !desk.apply(part).island {
                     continue;
                 }
                 let s = desk.snapshot();
