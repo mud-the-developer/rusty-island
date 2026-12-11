@@ -1,6 +1,8 @@
 //! The desktop side of rusty-island. [`Island`] is shared: it holds the state, runs the reducer and the springs, and
 //! draws frames. Each backend only feeds it events, copies its pixels to a surface and carries out its effects.
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(windows)]
 pub mod win;
 

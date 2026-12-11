@@ -19,14 +19,19 @@ pub struct Island {
     /// Pixels (at 100 % scale) between the screen's top edge and the island; 0 hangs it from the edge like a notch. Linux: a negative value sits it over a
     /// bar's reserved strip (niri-notch-rs used -49 for Waybar).
     pub top: i32,
-    /// Drop a notification from the system once the island has shown it. Default: yes on Linux (mako's card is a
-    /// duplicate), no on Windows (it would empty the user's notification history).
+    /// Drop a notification from the system once the island has shown it. Default: no. On Windows it would empty the
+    /// user's notification history; on Linux the island is the notification server, so its list is the history.
     pub dismiss_shown: Option<bool>,
     /// The text size in the open island, in pixels at 100 %.
     pub font_px: f32,
     /// How much bigger than the display's scale the notch is drawn (1.25 = 125 %). Unset on Windows: WinRust's UI
     /// scale (Settings > Size > Scale), so the notch stays as tall as the Mac menu bar.
     pub scale: Option<f32>,
+    /// Linux: the output (connector name, "eDP-1") the island sits on; unset: the first output the compositor names.
+    pub output: Option<String>,
+    /// Linux: the font family for the island's text ("Noto Sans"), resolved through fontconfig; unset: "sans-serif".
+    /// A Korean face and a symbol face follow it in the fallback chain.
+    pub font: Option<String>,
 }
 
 /// The desktop companion: a character you place anywhere that tells you what your Paseo agents do.
@@ -112,7 +117,7 @@ impl Default for Config {
 
 impl Default for Island {
     fn default() -> Self {
-        Self { top: 0, dismiss_shown: None, font_px: 13.0, scale: None }
+        Self { top: 0, dismiss_shown: None, font_px: 13.0, scale: None, output: None, font: None }
     }
 }
 
