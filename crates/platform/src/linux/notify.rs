@@ -6,11 +6,12 @@
 //! `expire_timeout`, not for critical ones); transient ones leave after their banner.
 
 use super::{
-    desk::{Control, DeskMsg, Reason, StartError},
+    desk::{Control, DeskMsg, InjectNote, OsdKind, Reason, StartError},
     desktop,
     icons::{self, ImageData},
     notes::{self, Incoming, Store},
 };
+use island_core::Urgency;
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
     collections::HashMap,
@@ -53,14 +54,17 @@ fn owner_on(conn: &Connection, name: &str) -> zbus::Result<Option<String>> {
     }))
 }
 
-/// Asks the running island to dismiss the newest notification or clear them all (`rusty-island dismiss` / `clear`).
+/// Asks the running island to dismiss the newest notification, clear them all, toggle the launcher or show an OSD
+/// (`rusty-island dismiss` / `clear` / `launcher` / `osd`).
 pub fn control(c: Control) -> Result<(), String> {
     let conn = Connection::session().map_err(|e| e.to_string())?;
-    let method = match c {
-        Control::Dismiss => "Dismiss",
-        Control::Clear => "Clear",
+    let reply = match c {
+        Control::Dismiss => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Dismiss", &()),
+        Control::Clear => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Clear", &()),
+        Control::Launcher => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Launcher", &()),
+        Control::Osd(kind) => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Osd", &(kind.name(),)),
     };
-    match conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), method, &()) {
+    match reply {
         Ok(_) => Ok(()),
         Err(zbus::Error::MethodError(name, ..)) if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" => Err("rusty-island is not running".into()),
         Err(e) => Err(e.to_string()),
@@ -77,6 +81,8 @@ enum Signal {
 /// What the bus methods and the main thread share.
 struct Shared {
     store: Mutex<Store>,
+    /// The ids of the island's own notes, by [`InjectNote::slot`] (each replaces the last of its slot).
+    injected: Mutex<HashMap<&'static str, u32>>,
     tx: Sender<DeskMsg>,
     signals: mpsc::Sender<Signal>,
     epoch: Instant,
@@ -124,7 +130,8 @@ impl Server {
     pub(super) fn start(conn: &Connection, tx: Sender<DeskMsg>) -> Result<Self, StartError> {
         let bus = |e: zbus::Error| StartError::Bus(e.to_string());
         let (stx, srx) = mpsc::channel();
-        let shared = Arc::new(Shared { store: Mutex::new(Store::default()), tx: tx.clone(), signals: stx, epoch: Instant::now() });
+        let shared =
+            Arc::new(Shared { store: Mutex::new(Store::default()), injected: Mutex::new(HashMap::new()), tx: tx.clone(), signals: stx, epoch: Instant::now() });
         conn.object_server().at(PATH, Notifications { shared: shared.clone() }).map_err(bus)?;
         conn.object_server().at(CONTROL_PATH, Island { tx }).map_err(bus)?;
         for name in [NAME, CONTROL] {
@@ -159,7 +166,7 @@ impl Server {
     pub(super) fn open(&self, id: u64, token: Option<String>) {
         let Ok(id) = u32::try_from(id) else { return };
         let Some((default, names)) =
-            self.shared.read(|s| s.get(id).map(|e| (e.default_action, [e.desktop_entry.clone().unwrap_or_default(), e.note.app.clone()].to_vec())))
+            self.shared.read(|s| s.get(id).map(|e| (e.default_action, [e.note.desktop_entry.clone().unwrap_or_default(), e.note.app.clone()].to_vec())))
         else {
             return;
         };
@@ -184,7 +191,32 @@ impl Server {
 
     pub(super) fn desktop_entry(&self, id: u64) -> Option<String> {
         let id = u32::try_from(id).ok()?;
-        self.shared.read(|s| s.get(id).and_then(|e| e.desktop_entry.clone()))
+        self.shared.read(|s| s.get(id).and_then(|e| e.note.desktop_entry.clone()))
+    }
+
+    /// Puts the island's own note into the store, replacing the last one of its slot (it keeps that id while it is
+    /// still there). No client hears of it: it has no sender.
+    pub(super) fn inject(&self, n: InjectNote) {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let incoming = Incoming {
+            app: notes::app(&n.app),
+            title: notes::title(&n.title),
+            body: notes::body(&n.body),
+            transient: n.transient,
+            urgency: n.urgency,
+            expire_timeout: -1,
+            at,
+            ..Incoming::default()
+        };
+        let mut injected = self.shared.injected.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let replaces = injected.get(n.slot).copied().unwrap_or(0);
+        let now = self.shared.now();
+        let added = self.shared.change(|s| s.notify(replaces, incoming, now));
+        injected.insert(n.slot, added.id);
+        drop(injected);
+        for id in added.dropped {
+            let _ = self.shared.signals.send(Signal::Closed(id, Reason::Expired));
+        }
     }
 }
 
@@ -262,6 +294,18 @@ impl Island {
     fn clear(&self) {
         let _ = self.tx.send(DeskMsg::Control(Control::Clear));
     }
+
+    /// Opens or closes the launcher (`rusty-island launcher`, the niri bind).
+    fn launcher(&self) {
+        let _ = self.tx.send(DeskMsg::Control(Control::Launcher));
+    }
+
+    /// Shows the OSD of `kind` ("volume" or "brightness") with the level read again (`rusty-island osd`).
+    fn osd(&self, kind: &str) -> zbus::fdo::Result<()> {
+        let kind = OsdKind::parse(kind).ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("no OSD {kind:?}: volume or brightness")))?;
+        let _ = self.tx.send(DeskMsg::Control(Control::Osd(kind)));
+        Ok(())
+    }
 }
 
 /// A `Notify` call made into a note: hints read, the picture decoded, the app named.
@@ -305,7 +349,11 @@ fn incoming(
         desktop_entry,
         default_action: actions.iter().step_by(2).any(|k| k == "default"),
         transient: hints.get("transient").is_some_and(Hint::truthy),
-        critical: matches!(hints.get("urgency"), Some(Hint::Int(2))),
+        urgency: match hints.get("urgency") {
+            Some(Hint::Int(0)) => Urgency::Low,
+            Some(Hint::Int(2)) => Urgency::Critical,
+            _ => Urgency::Normal,
+        },
         expire_timeout,
         at,
     }
@@ -409,7 +457,8 @@ mod tests {
         let n = incoming(String::new(), "", "s".into(), "<b>b</b>".into(), &["default".into(), "Open".into()], hints, 3_000);
         assert_eq!(n.desktop_entry.as_deref(), Some("ri-no-such-app"));
         assert_eq!(n.app, "ri-no-such-app", "no app name and no .desktop file: the entry's id");
-        assert!(n.default_action && n.transient && n.critical);
+        assert!(n.default_action && n.transient);
+        assert_eq!(n.urgency, Urgency::Critical);
         assert_eq!(n.icon.map(|i| (i.w, i.h)), Some((2, 1)));
     }
 
@@ -417,7 +466,8 @@ mod tests {
     fn a_default_action_is_a_key_not_a_label() {
         let n = incoming("app".into(), "", "s".into(), String::new(), &["open".into(), "default".into()], HashMap::new(), -1);
         assert!(!n.default_action);
-        assert!(!n.transient && !n.critical);
+        assert!(!n.transient);
+        assert_eq!(n.urgency, Urgency::Normal);
         assert_eq!(n.app, "app");
     }
 

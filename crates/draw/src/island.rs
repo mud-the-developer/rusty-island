@@ -5,6 +5,7 @@
 use crate::{Fonts, Rgba, Weight};
 use island_core::{
     Icon, Media, Note,
+    activity::Activities,
     i18n::{Key, Lang, t},
     island::{AppEvent, AppState, Feedback, Listing, Row, compact_pills},
 };
@@ -76,6 +77,8 @@ pub struct IslandView<'a> {
     pub now_ms: i64,
     /// The pointer on the surface, for the card under it.
     pub pointer: Option<(f32, f32)>,
+    /// The live activities (milestone 4): one may show in place of the notch's content, the privacy dots beside it.
+    pub activities: &'a Activities,
 }
 
 /// A rectangle: x, y, w, h.
@@ -187,10 +190,18 @@ pub fn draw_island(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView) -> Drawn 
     }
     let compact_a = (1.0 - open * 2.5).clamp(0.0, 1.0);
     let open_a = ((open - 0.55) / 0.45).clamp(0.0, 1.0);
+    let mut drawn = Drawn { rect: (x, y, w, h), ..Drawn::default() };
+    // W1: a live activity that wins over the island's state replaces the compact and the open content
+    if let Some(a) = v.activities.shown(v.state) {
+        crate::activity::draw(pm, fonts, v, &a, (x, y, w, h), &mut drawn);
+        crate::activity::draw_privacy(pm, v, (x, y, w, h));
+        return drawn;
+    }
     if compact_a > 0.0 {
         compact(pm, fonts, v, (x, y, w, h), compact_a);
     }
-    let mut drawn = Drawn { rect: (x, y, w, h), ..Drawn::default() };
+    // W1: the camera and microphone dots beside the notch
+    crate::activity::draw_privacy(pm, v, (x, y, w, h));
     if open_a > 0.0 {
         match v.state.listing() {
             Listing::None if shows_player(v.state) => player(pm, fonts, v, (x, y, w, h), open_a, &mut drawn),
@@ -220,6 +231,10 @@ fn compact(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f3
             fill(pm, &p, (if active { TEXT } else { FAINT }).with_alpha(a));
         }
         dx += dw + 4.0 * s;
+    }
+    // W2: the do-not-disturb mark, when it is on
+    if v.state.dnd {
+        crate::control::draw_dnd_mark(pm, v, (x, y, w, h), a);
     }
     // the status dot on the right
     let right = x + w - 12.0 * s;
@@ -846,6 +861,8 @@ pub(crate) fn stroke(pm: &mut Pixmap, p: &Path, c: Rgba, width: f32) {
 mod tests {
     use super::*;
 
+    static NO_ACTIVITIES: std::sync::LazyLock<Activities> = std::sync::LazyLock::new(Activities::default);
+
     fn view(state: &AppState, h: f32) -> IslandView<'_> {
         IslandView {
             state,
@@ -859,11 +876,12 @@ mod tests {
             now: 1_000,
             now_ms: 1_000_000,
             pointer: None,
+            activities: &NO_ACTIVITIES,
         }
     }
 
     fn note(id: u64, body: &str) -> Note {
-        Note { id, app: format!("App{id}"), title: "done".into(), body: body.into(), at: 900, icon: None }
+        Note { id, app: format!("App{id}"), title: "done".into(), body: body.into(), at: 900, ..Note::default() }
     }
 
     #[test]
@@ -889,7 +907,7 @@ mod tests {
 
     #[test]
     fn a_stack_unfolds_on_a_click_and_its_head_folds_it() {
-        let slack = |id| Note { id, app: "Slack".into(), title: "hi".into(), body: "b".into(), at: 900, icon: None };
+        let slack = |id| Note { id, app: "Slack".into(), title: "hi".into(), body: "b".into(), at: 900, ..Note::default() };
         let mut st = AppState { hovered: true, notes: vec![slack(3), note(2, ""), slack(1)], ..AppState::default() };
         assert_eq!(open_height(&st, 88.0), HEAD + CARD + STACK + CARD_SHORT + GAP + BOTTOM);
         let mut pm = Pixmap::new(480, 400).unwrap();

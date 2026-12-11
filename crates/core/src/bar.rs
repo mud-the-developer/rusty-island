@@ -20,6 +20,10 @@ pub struct BarState {
     /// The StatusNotifierItems in registration order (at most 32; `Passive` ones are not here).
     pub tray: Vec<TrayItem>,
     pub ue: Option<Ue>,
+    /// Do not disturb is on: the bell shows. Set by the main thread with the island's state.
+    pub dnd: bool,
+    /// The control center is open (its glyph is lit). Set by the control center's code.
+    pub center_open: bool,
 }
 
 /// One workspace button.
@@ -58,6 +62,8 @@ pub struct Battery {
     pub charging: bool,
     /// `State` FullyCharged (4).
     pub full: bool,
+    /// On the charger: `State` Charging (1), FullyCharged (4) or PendingCharge (5).
+    pub plugged: bool,
 }
 
 /// The Wi-Fi device's link.
@@ -137,6 +143,12 @@ pub enum BarHit {
     Tray(TrayKey),
     /// Open the dashboard.
     Ue,
+    /// The control-center glyph at the right end: open or close the control center.
+    ControlCenter,
+    /// The do-not-disturb bell (shown while it is on): opens the control center too.
+    Dnd,
+    /// A status item without an action of its own (clock, battery, Wi-Fi): a click there is not on the empty bar.
+    Status,
 }
 
 /// The clock's text: "12월 12일 (토) 03:40" in Korean, "Sat 12 Dec 03:40" in English.

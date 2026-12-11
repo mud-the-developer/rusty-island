@@ -460,6 +460,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         body: "demo notification".into(),
                         at: 0,
                         icon: None,
+                        ..island_core::Note::default()
                     },
                 );
                 let now_ms = a.now();

@@ -16,10 +16,14 @@ island-draw.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # SVG app and tray icons (no text, raster images or svgz); the same tiny-skia as island-draw
 resvg = { version = "=0.45.1", default-features = false }
+# inotify (the backlight, /dev/video*) and ioctl (VIDIOC_QUERYCAP) without libc bindings of our own
+rustix = { version = "1.1", features = ["fs"] }
 serde_json.workspace = true
-smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop"] }
+# xkbcommon: the launcher's and the password prompt's keyboard (milestone 4 turns R19 of milestone 3 around)
+smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# unstable: zwp_text_input_v3 for Korean typing in the launcher
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 zbus = { version = "5.19", default-features = false, features = ["blocking-api", "async-io"] }
 zune-jpeg = "0.5"
 

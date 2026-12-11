@@ -7,6 +7,7 @@ pub mod linux;
 pub mod win;
 
 use island_core::{
+    activity::{self, Activities},
     config::Config,
     i18n::Lang,
     island::{AppEvent, AppState, Effect, UiMode, reduce},
@@ -22,6 +23,8 @@ pub const OPEN: (f32, f32) = (460.0, 88.0);
 pub struct Island {
     pub state: AppState,
     pub config: Config,
+    /// The live activities (milestone 4, W1 feeds them through `linux/activity.rs`).
+    pub activities: Activities,
     lang: Lang,
     fonts: Fonts,
     scale: f32,
@@ -36,8 +39,10 @@ impl Island {
     #[must_use]
     pub fn new(config: Config, lang: Lang, fonts: Fonts, scale: f32) -> Self {
         let pm = canvas(scale);
+        let activities = Activities::new(config.island.activities, config.ue.bler_alarm_pct);
         Self {
             state: AppState::default(),
+            activities,
             config,
             lang,
             fonts,
@@ -84,6 +89,9 @@ impl Island {
 
     /// Runs the reducer. The caller carries out the effects and asks for frames while [`Island::frame`] says so.
     pub fn event(&mut self, e: AppEvent) -> Vec<Effect> {
+        if let AppEvent::Tick { now_ms } = e {
+            self.activities.tick(now_ms);
+        }
         let (next, effects) = reduce(&self.state, e);
         self.state = next;
         effects
@@ -92,12 +100,17 @@ impl Island {
     /// Whether the state has a deadline the caller must wake up for with `Tick`.
     #[must_use]
     pub fn waiting(&self) -> bool {
-        self.state.auto_open_until_ms.is_some() || self.state.feedback.is_some()
+        self.state.auto_open_until_ms.is_some() || self.state.feedback.is_some() || self.activities.waiting()
     }
 
     /// Advances the springs by `dt_ms` and draws. Returns true while the pill is still moving.
     pub fn frame(&mut self, dt_ms: f32) -> bool {
-        let (tw, th) = if self.state.mode == UiMode::Open { (OPEN.0, open_height(&self.state, OPEN.1)) } else { COMPACT };
+        // a live activity that wins over the island's state sizes the pill
+        let (tw, th) = match self.activities.shown(&self.state) {
+            Some(a) => activity::size(&a),
+            None if self.state.mode == UiMode::Open => (OPEN.0, open_height(&self.state, OPEN.1)),
+            None => COMPACT,
+        };
         let moving_w = self.w.step(tw * self.scale, dt_ms);
         let moving_h = self.h.step(th * self.scale, dt_ms);
         let want = canvas_h(self.scale, self.h.value.max(th * self.scale));
@@ -117,11 +130,12 @@ impl Island {
             now: unix_ms / 1000,
             now_ms: unix_ms,
             pointer: self.pointer,
+            activities: &self.activities,
         };
         self.drawn = draw_island(&mut self.pm, &mut self.fonts, &view);
         // the open player keeps drawing while the song plays: its level bars dance and its progress moves
         let playing = self.state.mode == UiMode::Open && shows_player(&self.state) && self.state.media.as_ref().is_some_and(|m| m.playing);
-        moving_w || moving_h || playing
+        moving_w || moving_h || playing || self.activities.animating()
     }
 
     /// The last frame: premultiplied RGBA.
@@ -242,7 +256,7 @@ mod notifications {
     use island_core::{Note, Snapshot};
 
     fn note(id: u64) -> Note {
-        Note { id, app: format!("App{id}"), title: format!("job {id}"), body: "finished".into(), at: 0, icon: None }
+        Note { id, app: format!("App{id}"), title: format!("job {id}"), body: "finished".into(), ..Note::default() }
     }
 
     #[test]

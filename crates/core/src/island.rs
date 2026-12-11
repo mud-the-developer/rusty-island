@@ -6,7 +6,7 @@
 //! dot, and hovering opens the whole list (the system's notification center), newest first, to open or clear. Two or
 //! more from one app fold into a stack that opens on a click.
 
-use crate::{Media, Note, Snapshot};
+use crate::{Media, Note, Snapshot, Urgency};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiMode {
@@ -45,6 +45,8 @@ pub struct AppState {
     pub auto_open_until_ms: Option<u64>,
     pub workspaces: Vec<String>,
     pub active_workspace: usize,
+    /// Do not disturb: new notifications go to the list without a banner, unless they are critical.
+    pub dnd: bool,
 }
 
 impl Default for AppState {
@@ -65,6 +67,7 @@ impl Default for AppState {
             auto_open_until_ms: None,
             workspaces: vec!["1".into()],
             active_workspace: 0,
+            dnd: false,
         }
     }
 }
@@ -199,6 +202,8 @@ pub enum AppEvent {
     MediaPlayPause,
     MediaPrev,
     MediaNext,
+    /// Do not disturb on or off (the control center, the launcher).
+    SetDnd(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,14 +283,19 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             next.started = true;
             settle(&mut next);
             if !new.is_empty() {
-                for n in &new {
+                // do not disturb: only critical ones drop down; the others wait in the list, counted by the dot
+                let quiet = new.iter().filter(|n| next.dnd && n.urgency != Urgency::Critical).count();
+                let banner: Vec<Note> = new.into_iter().filter(|n| !next.dnd || n.urgency == Urgency::Critical).collect();
+                for n in &banner {
                     effects.push(Effect::DismissNotification { id: n.id, delay_ms: NOTIFICATION_DISMISS_DELAY_MS, auto: true });
                 }
                 if !next.hovered {
-                    next.unread += new.len();
+                    next.unread += banner.len() + quiet;
+                }
+                if !next.hovered && !banner.is_empty() {
                     // newest on top, then what was already on the banner
-                    next.fresh.retain(|f| !new.iter().any(|n| n.id == f.id));
-                    next.fresh.splice(0..0, new);
+                    next.fresh.retain(|f| !banner.iter().any(|n| n.id == f.id));
+                    next.fresh.splice(0..0, banner);
                     next.feedback = None;
                     next.auto_open_until_ms = Some(now_ms + NOTIFICATION_OPEN_MS);
                 }
@@ -361,6 +371,7 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             }
             effects.push(Effect::MediaToggle);
         }
+        AppEvent::SetDnd(on) => next.dnd = on,
         AppEvent::MediaPrev => effects.push(Effect::MediaPrev),
         AppEvent::MediaNext => effects.push(Effect::MediaNext),
         AppEvent::ClearGroup { app } => {
@@ -415,11 +426,11 @@ mod tests {
     use super::*;
 
     fn note(id: u64, title: &str) -> Note {
-        Note { id, app: format!("App{id}"), title: title.into(), body: String::new(), at: 0, icon: None }
+        Note { id, app: format!("App{id}"), title: title.into(), ..Note::default() }
     }
 
     fn from(id: u64, app: &str) -> Note {
-        Note { id, app: app.into(), title: "t".into(), body: String::new(), at: 0, icon: None }
+        Note { id, app: app.into(), title: "t".into(), ..Note::default() }
     }
 
     fn snap(notes: Vec<Note>) -> Snapshot {
@@ -572,6 +583,23 @@ mod tests {
         assert_eq!(fx, vec![Effect::DismissNotification { id: 1, delay_ms: NOTIFICATION_DISMISS_DELAY_MS, auto: true }]);
         let (_, fx) = reduce(&s, AppEvent::SnapshotUpdated { snapshot: snap(vec![note(1, "downloading 90%")]), now_ms: 2_000 });
         assert!(fx.is_empty(), "the same words again are not news");
+    }
+
+    #[test]
+    fn do_not_disturb_keeps_banners_down_but_lets_critical_ones_through() {
+        let (s, _) = reduce(&AppState::default(), AppEvent::SnapshotUpdated { snapshot: snap(vec![]), now_ms: 0 });
+        let (s, _) = reduce(&s, AppEvent::SetDnd(true));
+        let (s, fx) = reduce(&s, AppEvent::SnapshotUpdated { snapshot: snap(vec![note(1, "quiet")]), now_ms: 10 });
+        assert_eq!((s.mode, s.fresh.len(), s.unread, s.notes.len()), (UiMode::Compact, 0, 1, 1), "listed and counted, no banner");
+        assert!(fx.is_empty(), "never shown: nothing to drop after showing");
+        let alarm = Note { urgency: Urgency::Critical, ..note(2, "alarm") };
+        let (s, fx) = reduce(&s, AppEvent::SnapshotUpdated { snapshot: snap(vec![alarm, note(1, "quiet")]), now_ms: 20 });
+        assert_eq!(s.fresh.iter().map(|n| n.id).collect::<Vec<_>>(), [2]);
+        assert_eq!((s.mode, s.unread), (UiMode::Open, 2));
+        assert_eq!(fx, vec![Effect::DismissNotification { id: 2, delay_ms: NOTIFICATION_DISMISS_DELAY_MS, auto: true }]);
+        let (s, _) = reduce(&s, AppEvent::SetDnd(false));
+        let (s, _) = reduce(&s, AppEvent::SnapshotUpdated { snapshot: snap(vec![note(3, "loud"), note(1, "quiet")]), now_ms: 30 });
+        assert_eq!(s.fresh.first().map(|n| n.id), Some(3), "off again: banners as before");
     }
 
     #[test]

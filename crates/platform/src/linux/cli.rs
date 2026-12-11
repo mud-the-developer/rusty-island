@@ -1,6 +1,9 @@
-//! The Linux subcommands: `install --user`, `uninstall --user`, `doctor`, `dismiss`, `clear`.
+//! The Linux subcommands: `install --user`, `uninstall --user`, `doctor`, `dismiss`, `clear`, `launcher`, `osd`.
 
-use super::{desk::Control, fonts, mpris, niri, notify};
+use super::{
+    desk::{Control, OsdKind},
+    fonts, mpris, niri, notify,
+};
 use std::{
     collections::HashMap,
     fs,
@@ -19,6 +22,8 @@ use zbus::zvariant::{OwnedValue, Value};
 
 pub const USAGE: &str = "usage: rusty-island [--demo]
        rusty-island dismiss | clear          close the newest notification / all of them
+       rusty-island launcher                 open or close the launcher (bind it to Win+Space)
+       rusty-island osd volume|brightness    show the level in the notch
        rusty-island install --user [--force] run at login (systemd) and be the notification server
        rusty-island uninstall --user         undo install
        rusty-island doctor                   check the session (and the bar's sources)";
@@ -38,6 +43,10 @@ pub enum Command {
     },
     Dismiss,
     Clear,
+    /// Toggle the running island's launcher.
+    Launcher,
+    /// Show the running island's OSD of this level.
+    Osd(OsdKind),
     Install {
         force: bool,
     },
@@ -66,6 +75,8 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
         ["--demo"] => Ok(Command::Run { demo: true }),
         ["dismiss"] => Ok(Command::Dismiss),
         ["clear"] => Ok(Command::Clear),
+        ["launcher"] => Ok(Command::Launcher),
+        ["osd", kind] => OsdKind::parse(kind).map(Command::Osd).ok_or_else(|| format!("no OSD {kind:?}: volume or brightness")),
         ["doctor"] => Ok(Command::Doctor),
         ["install", rest @ ..] => user(rest, true).map(|force| Command::Install { force }),
         ["uninstall", rest @ ..] => user(rest, false).map(|_| Command::Uninstall),
@@ -246,7 +257,7 @@ pub fn active_activation(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     })
 }
 
-/// `rusty-island dismiss` / `clear`.
+/// `rusty-island dismiss` / `clear` / `launcher` / `osd`.
 #[must_use]
 pub fn control(c: Control) -> i32 {
     match notify::control(c) {
@@ -850,6 +861,11 @@ mod tests {
         assert_eq!(p(&["--demo"]), Ok(Command::Run { demo: true }));
         assert_eq!(p(&["dismiss"]), Ok(Command::Dismiss));
         assert_eq!(p(&["clear"]), Ok(Command::Clear));
+        assert_eq!(p(&["launcher"]), Ok(Command::Launcher));
+        assert_eq!(p(&["osd", "volume"]), Ok(Command::Osd(OsdKind::Volume)));
+        assert_eq!(p(&["osd", "brightness"]), Ok(Command::Osd(OsdKind::Brightness)));
+        assert!(p(&["osd", "mic"]).is_err());
+        assert!(p(&["osd"]).is_err());
         assert_eq!(p(&["doctor"]), Ok(Command::Doctor));
         assert_eq!(p(&["install", "--user"]), Ok(Command::Install { force: false }));
         assert_eq!(p(&["install", "--force", "--user"]), Ok(Command::Install { force: true }));

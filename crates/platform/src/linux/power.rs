@@ -78,14 +78,14 @@ fn battery(props: &HashMap<String, OwnedValue>) -> Option<Battery> {
     map(present, pct, state)
 }
 
-/// UPower's `IsPresent`, `Percentage` and `State` (1 charging, 4 fully charged) as the bar's battery.
+/// UPower's `IsPresent`, `Percentage` and `State` (1 charging, 4 fully charged, 5 pending charge) as the bar's battery.
 fn map(present: bool, pct: f64, state: u32) -> Option<Battery> {
     if !present {
         return None;
     }
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=100 first")]
     let pct = if pct.is_finite() { pct.round().clamp(0.0, 100.0) as u8 } else { 0 };
-    Some(Battery { pct, charging: state == 1, full: state == 4 })
+    Some(Battery { pct, charging: state == 1, full: state == 4, plugged: matches!(state, 1 | 4 | 5) })
 }
 
 #[cfg(test)]
@@ -94,10 +94,11 @@ mod tests {
 
     #[test]
     fn upower_states_map_to_the_battery() {
-        assert_eq!(map(true, 57.4, 2), Some(Battery { pct: 57, charging: false, full: false }), "discharging");
-        assert_eq!(map(true, 80.5, 1), Some(Battery { pct: 81, charging: true, full: false }), "charging");
-        assert_eq!(map(true, 100.0, 4), Some(Battery { pct: 100, charging: false, full: true }), "fully charged");
-        assert_eq!(map(true, 99.0, 5).map(|b| (b.charging, b.full)), Some((false, false)), "pending charge");
+        assert_eq!(map(true, 57.4, 2), Some(Battery { pct: 57, charging: false, full: false, plugged: false }), "discharging");
+        assert_eq!(map(true, 80.5, 1), Some(Battery { pct: 81, charging: true, full: false, plugged: true }), "charging");
+        assert_eq!(map(true, 100.0, 4), Some(Battery { pct: 100, charging: false, full: true, plugged: true }), "fully charged");
+        assert_eq!(map(true, 99.0, 5).map(|b| (b.charging, b.full, b.plugged)), Some((false, false, true)), "pending charge: on the charger");
+        assert_eq!(map(true, 99.0, 6).map(|b| b.plugged), Some(false), "pending discharge");
         assert_eq!(map(true, 140.0, 0).map(|b| b.pct), Some(100));
         assert_eq!(map(true, f64::NAN, 0).map(|b| b.pct), Some(0));
         assert_eq!(map(false, 50.0, 2), None, "no battery");
@@ -110,6 +111,6 @@ mod tests {
         p.insert("IsPresent".into(), Value::Bool(true).try_into().unwrap());
         p.insert("Percentage".into(), Value::F64(42.0).try_into().unwrap());
         p.insert("State".into(), Value::U32(1).try_into().unwrap());
-        assert_eq!(battery(&p), Some(Battery { pct: 42, charging: true, full: false }));
+        assert_eq!(battery(&p), Some(Battery { pct: 42, charging: true, full: false, plugged: true }));
     }
 }

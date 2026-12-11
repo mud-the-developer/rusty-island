@@ -37,12 +37,14 @@ pub struct Dock {
     pub icon_px: u32,
 }
 
-/// Linux: the ue2-gui dashboard whose `status` the bar shows.
+/// Linux: the ue2-gui dashboard whose `status` the bar shows and whose live log the notch's 5G activity follows.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Ue {
-    /// The dashboard's base URL (`http://host:port`); empty hides the item.
+    /// The dashboard's base URL (`http://host:port`); empty hides the item and the 5G activity.
     pub url: String,
+    /// The BLER alarm: `crc_bler_new_pct` at or above this for 5 log seconds in a row (at most once a minute).
+    pub bler_alarm_pct: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -64,6 +66,9 @@ pub struct Island {
     /// Linux: the font family for the island's text ("Noto Sans"), resolved through fontconfig; unset: "sans-serif".
     /// A Korean face and a symbol face follow it in the fallback chain.
     pub font: Option<String>,
+    /// Linux: live activities in the notch (volume and brightness OSD, 한/EN flash, charging, low battery, the
+    /// camera and microphone dots, 5G). Their readers run when this or `[bar] enabled` is on.
+    pub activities: bool,
 }
 
 /// The desktop companion: a character you place anywhere that tells you what your Paseo agents do.
@@ -157,7 +162,7 @@ impl Default for Config {
 
 impl Default for Island {
     fn default() -> Self {
-        Self { top: 0, dismiss_shown: None, font_px: 13.0, scale: None, output: None, font: None }
+        Self { top: 0, dismiss_shown: None, font_px: 13.0, scale: None, output: None, font: None, activities: true }
     }
 }
 
@@ -175,7 +180,7 @@ impl Default for Dock {
 
 impl Default for Ue {
     fn default() -> Self {
-        Self { url: "http://127.0.0.1:8790".into() }
+        Self { url: "http://127.0.0.1:8790".into(), bler_alarm_pct: 10.0 }
     }
 }
 
@@ -244,6 +249,16 @@ fps = 20
         assert!(!c.bar.enabled);
         assert_eq!((c.dock.enabled, c.dock.pins.as_slice(), c.dock.icon_px), (true, ["foot".to_string()].as_slice(), 40));
         assert_eq!(c.ue.url, "");
+    }
+
+    #[test]
+    fn activities_default_on_and_the_bler_alarm_at_ten_percent() {
+        let d = Config::default();
+        assert!(d.island.activities);
+        assert_eq!(d.ue.bler_alarm_pct, 10.0);
+        let c = Config::parse("[island]\nactivities = false\n[ue]\nbler_alarm_pct = 25\n").unwrap();
+        assert!(!c.island.activities);
+        assert_eq!((c.ue.bler_alarm_pct, c.ue.url.as_str()), (25.0, "http://127.0.0.1:8790"));
     }
 
     #[test]

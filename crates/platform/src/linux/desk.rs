@@ -4,12 +4,16 @@
 //! and send [`DeskMsg`] into the main loop's channel. The main thread folds them into a [`Desk`] and hands the island
 //! a [`Snapshot`], the bar a [`BarState`] and the dock its [`DockItem`]s; effects go back out through [`DeskCtl`],
 //! which never blocks.
+//!
+//! Milestone 4 adds the slices' messages and actions (the variants and methods are frozen; each slice's own message
+//! enum lives in its own file): W1 activities and 5G, W2 the control center, W3 the dock, W4 the launcher.
 
 use island_core::{
-    Media, Note, Snapshot,
+    Media, Note, Snapshot, Urgency,
     bar::{BarState, Battery, Ime, LocalTime, Net, TrayItem, TrayKey, Ue, Volume, Workspace},
     config::Config,
-    dock::{self, AppLook, DockItem, NiriWindow},
+    control::Profile,
+    dock::{self, AppLook, Badges, DockItem, NiriWindow},
     menu::MenuItem,
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
@@ -49,6 +53,35 @@ pub enum DeskMsg {
     /// Names and icons for the dock that [`DeskCtl::request_dock_icons`] asked for at the px it carries. From
     /// `desktop.rs`.
     DockIcons(u32, Vec<AppLook>),
+    /// The backlight's level in % of `max_brightness` (None: no backlight). From `backlight.rs` (W1); the OSD and the
+    /// control center's slider follow it.
+    Brightness(Option<u8>),
+    /// W1's readers (camera, microphone, the 5G stream): handled by `activity.rs`.
+    Activity(super::activity::ActivityMsg),
+    /// W2's readers (Wi-Fi, Bluetooth, power profiles): handled by `control.rs`.
+    Center(super::control::CenterMsg),
+    /// W3's replies (the pins file written): handled by `dockpanel.rs`.
+    Dock(super::dockpanel::DockMsg),
+    /// W4's readers (apps, clipboard, SSH hosts, history): handled by `launcher.rs`.
+    Launcher(super::launcher::LauncherMsg),
+    /// The password prompt's answer for Wi-Fi network `ssid` (None: cancelled). Sent by `prompt.rs` (W4) for
+    /// `App::ask_password`; handled by `control.rs` (W2).
+    Password { ssid: String, psk: Option<String> },
+    /// A notification the island makes itself (the 5G notes, a failed UE action): into the store.
+    Inject(InjectNote),
+}
+
+/// A notification the island makes itself: it goes into the store as a `Notify` call from `app` would, replacing the
+/// last one injected under the same `slot` (one per category), and follows do not disturb like any other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectNote {
+    pub slot: &'static str,
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    pub urgency: Urgency,
+    /// Dropped from the list once its banner has been shown.
+    pub transient: bool,
 }
 
 /// A tray change.
@@ -80,6 +113,8 @@ pub enum VolumeOp {
     Up,
     /// −5 %.
     Down,
+    /// This many % (capped at 100 %): the control center's slider.
+    Set(u8),
 }
 
 /// Which tray click [`DeskCtl::tray_activate`] carries out.
@@ -100,15 +135,44 @@ pub struct Changed {
     pub bar: bool,
     /// [`Desk::dock`].
     pub dock: bool,
+    /// What the control center shows of the desk: the volume, the brightness, the Wi-Fi link.
+    pub control: bool,
 }
 
-/// What `rusty-island dismiss` / `clear` ask for. The main thread runs them through the reducer.
+/// What `rusty-island dismiss` / `clear` / `launcher` / `osd` ask for, through `dev.mud.RustyIsland`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
-    /// Close the newest notification.
+    /// Close the newest notification (through the reducer).
     Dismiss,
-    /// Close every notification.
+    /// Close every notification (through the reducer).
     Clear,
+    /// Open or close the launcher (the niri bind for Win+Space).
+    Launcher,
+    /// Read the level again and show its OSD (the fallback when a change is not seen by itself).
+    Osd(OsdKind),
+}
+
+/// Which level `rusty-island osd` shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdKind {
+    Volume,
+    Brightness,
+}
+
+impl OsdKind {
+    /// Its name on the command line and on the bus.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Volume => "volume",
+            Self::Brightness => "brightness",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Volume, Self::Brightness].into_iter().find(|k| k.name() == name)
+    }
 }
 
 /// Why a notification closed: the `NotificationClosed` reasons of the notification spec.
@@ -179,11 +243,15 @@ pub struct Desk {
     pub focused_window: Option<u64>,
     /// The dock's names and icons, by app id in lower case.
     pub looks: HashMap<String, AppLook>,
+    /// The backlight in % (None: none, or not read yet).
+    pub brightness: Option<u8>,
+    /// The dock's unread badges (W3).
+    pub badges: Badges,
 }
 
 impl Desk {
-    /// Takes in a reader's part and says which views may have changed. `Expire`, `Control` and `TrayMenu` are not
-    /// parts: the main thread handles them and this changes nothing.
+    /// Takes in a reader's part and says which views may have changed. `Expire`, `Control`, `TrayMenu`, the slices'
+    /// own messages, `Password` and `Inject` are not parts: the main thread handles them and this changes nothing.
     pub fn apply(&mut self, msg: DeskMsg) -> Changed {
         fn swap<T: PartialEq>(old: &mut T, new: T) -> bool {
             let changed = *old != new;
@@ -194,17 +262,22 @@ impl Desk {
         let bar = |c| Changed { bar: c, ..Changed::default() };
         let dock = |c| Changed { dock: c, ..Changed::default() };
         let p = &mut self.parts;
+        let both = |c| Changed { bar: c, control: c, ..Changed::default() };
         match msg {
             DeskMsg::Niri(n) => {
                 // the bar shows the workspaces and the app, not the title
                 let bar = self.niri.workspaces != n.workspaces || self.niri.app != n.app;
-                Changed { island: swap(&mut self.niri, n), bar, dock: false }
+                Changed { island: swap(&mut self.niri, n), bar, ..Changed::default() }
             }
-            DeskMsg::Notes(n) => island(swap(&mut self.notes, n)),
+            DeskMsg::Notes(n) => {
+                let c = swap(&mut self.notes, n);
+                let badges = c && self.badges.update(&self.notes, &self.windows, self.focused_window);
+                Changed { island: c, dock: badges, ..Changed::default() }
+            }
             DeskMsg::Media(m) => island(swap(&mut self.media, m)),
             DeskMsg::Power(b) => bar(swap(&mut p.battery, b)),
-            DeskMsg::Net(n) => bar(swap(&mut p.net, n)),
-            DeskMsg::Audio(v) => bar(swap(&mut p.volume, v)),
+            DeskMsg::Net(n) => both(swap(&mut p.net, n)),
+            DeskMsg::Audio(v) => both(swap(&mut p.volume, v)),
             DeskMsg::Ime(i) => bar(swap(&mut p.ime, i)),
             DeskMsg::Clock(t) => bar(swap(&mut p.clock, Some(t))),
             DeskMsg::Ue(u) => bar(swap(&mut p.ue, u)),
@@ -222,8 +295,9 @@ impl Desk {
             }
             DeskMsg::Tray(TrayEvent::Clear) => bar(!std::mem::take(&mut p.tray).is_empty()),
             DeskMsg::Windows(w, f) => {
-                let c = swap(&mut self.windows, w);
-                dock(swap(&mut self.focused_window, f) | c)
+                let c = swap(&mut self.windows, w) | swap(&mut self.focused_window, f);
+                let badges = c && self.badges.update(&self.notes, &self.windows, self.focused_window);
+                dock(c | badges)
             }
             DeskMsg::DockIcons(_, looks) => {
                 let mut c = false;
@@ -236,7 +310,16 @@ impl Desk {
                 }
                 dock(c)
             }
-            DeskMsg::Expire { .. } | DeskMsg::Control(_) | DeskMsg::TrayMenu(..) => Changed::default(),
+            DeskMsg::Brightness(b) => Changed { control: swap(&mut self.brightness, b), ..Changed::default() },
+            DeskMsg::Expire { .. }
+            | DeskMsg::Control(_)
+            | DeskMsg::TrayMenu(..)
+            | DeskMsg::Activity(_)
+            | DeskMsg::Center(_)
+            | DeskMsg::Dock(_)
+            | DeskMsg::Launcher(_)
+            | DeskMsg::Password { .. }
+            | DeskMsg::Inject(_) => Changed::default(),
         }
     }
 
@@ -270,10 +353,12 @@ impl Desk {
         BarState { workspaces, app: self.niri.app.clone(), ..self.parts.clone() }
     }
 
-    /// The dock's items: [`dock::fold`] of the pins, niri's windows and the looks resolved so far.
+    /// The dock's items: [`dock::fold`] of the pins, niri's windows and the looks resolved so far, with their badges.
     #[must_use]
     pub fn dock(&self) -> Vec<DockItem> {
-        dock::fold(&self.pins, &self.windows, self.focused_window, &self.looks)
+        let mut items = dock::fold(&self.pins, &self.windows, self.focused_window, &self.looks);
+        self.badges.fill(&mut items, &self.notes);
+        items
     }
 
     /// The wheel's workspace switch, aimed at the island's output. None when there is nowhere to go.
@@ -314,6 +399,11 @@ pub enum StartError {
 pub struct DeskCtl {
     notify: super::notify::Server,
     conn: zbus::blocking::Connection,
+    /// The system bus (UPower, NetworkManager, BlueZ, logind, power profiles); None while no reader needs it or it is
+    /// unreachable.
+    sys: Option<zbus::blocking::Connection>,
+    /// `[ue] url`, for the UE log actions.
+    ue_url: String,
     /// The chosen MPRIS player's bus name, kept by the MPRIS reader.
     player: std::sync::Arc<std::sync::Mutex<String>>,
     /// For the replies that come back as messages ([`DeskMsg::DockIcons`]).
@@ -327,9 +417,9 @@ pub struct DeskCtl {
 
 impl DeskCtl {
     /// Starts the readers: the notification server (owns `org.freedesktop.Notifications` and `dev.mud.RustyIsland`),
-    /// the niri reader and the MPRIS reader; with `[bar] enabled` also the clock, UPower and NetworkManager (one
-    /// system bus connection), audio, fcitx5, tray and UE readers. Each sends its parts to `tx`. Call after the first
-    /// (empty) snapshot.
+    /// the niri reader and the MPRIS reader; with `[bar] enabled` or `[island] activities` (V16) also UPower and
+    /// NetworkManager (one system bus connection), audio, fcitx5, the backlight, the camera and the UE reader; with
+    /// `[bar] enabled` the clock and the tray. Each sends its parts to `tx`. Call after the first (empty) snapshot.
     pub fn start(tx: Sender<DeskMsg>, config: &Config) -> Result<Self, StartError> {
         // a player that hangs must not hang the reader
         let conn = zbus::blocking::connection::Builder::session()
@@ -338,23 +428,30 @@ impl DeskCtl {
         let notify = super::notify::Server::start(&conn, tx.clone())?;
         super::niri::spawn(tx.clone());
         let player = super::mpris::spawn(conn.clone(), tx.clone());
-        let (mut audio, mut ime, mut tray) = (None, None, None);
+        let (mut audio, mut ime, mut tray, mut sys) = (None, None, None, None);
         if config.bar.enabled {
             super::clock::spawn(tx.clone());
+        }
+        if config.bar.enabled || config.island.activities {
             match zbus::blocking::connection::Builder::system().and_then(|b| b.method_timeout(std::time::Duration::from_secs(3)).build()) {
-                Ok(sys) => {
-                    super::power::spawn(sys.clone(), tx.clone());
-                    super::net::spawn(sys, tx.clone());
+                Ok(s) => {
+                    super::power::spawn(s.clone(), tx.clone());
+                    super::net::spawn(s.clone(), tx.clone());
+                    sys = Some(s);
                 }
                 Err(e) => eprintln!("rusty-island: the system bus: {e}; no battery or Wi-Fi"),
             }
             audio = Some(super::audio::spawn(tx.clone()));
             let i = super::ime::spawn(conn.clone(), tx.clone());
-            tray = super::tray::start(&conn, tx.clone(), i.hint());
+            if config.bar.enabled {
+                tray = super::tray::start(&conn, tx.clone(), i.hint());
+            }
             ime = Some(i);
-            super::ue::spawn(config.ue.url.clone(), tx.clone());
+            super::uesse::spawn(config.ue.url.clone(), tx.clone());
+            super::backlight::spawn(tx.clone());
+            super::privacy::spawn(tx.clone());
         }
-        Ok(Self { notify, conn, player, tx, _audio: audio, ime, tray })
+        Ok(Self { notify, conn, sys, ue_url: config.ue.url.clone(), player, tx, _audio: audio, ime, tray })
     }
 
     /// A notification card was clicked: send `ActivationToken(id, token)` when there is one, then
@@ -441,6 +538,61 @@ impl DeskCtl {
     /// Launches `app_id` from its `.desktop` `Exec=` through niri's `Spawn`, on a short thread.
     pub fn dock_launch(&self, app_id: &str) {
         super::niri::launch(app_id.to_string());
+    }
+
+    /// The session bus connection (the notification server's), for the slices' own calls.
+    #[must_use]
+    pub fn session_bus(&self) -> &zbus::blocking::Connection {
+        &self.conn
+    }
+
+    /// The system bus connection, when the readers made one.
+    #[must_use]
+    pub fn system_bus(&self) -> Option<&zbus::blocking::Connection> {
+        self.sys.as_ref()
+    }
+
+    /// A sender into the main loop, for the slices' own reader threads.
+    #[must_use]
+    pub fn sender(&self) -> Sender<DeskMsg> {
+        self.tx.clone()
+    }
+
+    /// Puts a notification of the island's own into the store (see [`InjectNote`]).
+    pub fn inject_note(&self, n: InjectNote) {
+        self.notify.inject(n);
+    }
+
+    /// Sets the backlight to `pct` % (at least 5 %) through logind's `SetBrightness`, off the main thread (W1:
+    /// `backlight.rs`).
+    pub fn set_brightness(&self, pct: u8) {
+        super::backlight::set(self.sys.clone(), pct);
+    }
+
+    /// Switches the power profile, off the main thread (W2: `profiles.rs`).
+    pub fn set_profile(&self, p: Profile) {
+        super::profiles::set(self.sys.clone(), p);
+    }
+
+    /// niri's `ToggleOverview` (the bar's empty area, the launcher), on a short thread (W3: `dockpanel.rs`).
+    pub fn overview(&self) {
+        super::dockpanel::overview();
+    }
+
+    /// niri's `CloseWindow` on window `id` (the dock's menu), on a short thread (W3: `dockpanel.rs`).
+    pub fn close_window(&self, id: u64) {
+        super::dockpanel::close_window(id);
+    }
+
+    /// Starts (true) or stops the UE dashboard's log collection: `POST /action/logs_start` / `logs_stop` with the
+    /// dashboard's `Origin`, off the main thread; a failure comes back as a note (W1: `uesse.rs`).
+    pub fn ue_logs(&self, start: bool) {
+        super::uesse::action(&self.ue_url, start, self.tx.clone());
+    }
+
+    /// Locks the screen: `swaylock -f` through niri's `Spawn` (`loginctl lock-session` is unreliable here).
+    pub fn lock(&self) {
+        super::niri::spawn_command(vec!["swaylock".into(), "-f".into()]);
     }
 
     /// Opens `url` with `xdg-open` through niri's `Spawn` (the UE item's click), on a short thread.

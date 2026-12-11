@@ -143,6 +143,10 @@ enum Item<'a> {
     Ime(&'static str),
     Ue(&'a Ue, Option<String>),
     Tray(&'a TrayItem),
+    /// W2: the control-center glyph (`open`: the panel is open).
+    Control(bool),
+    /// W2: the do-not-disturb bell.
+    Dnd,
 }
 
 impl Item<'_> {
@@ -152,7 +156,9 @@ impl Item<'_> {
             Item::Ime(_) => Some(BarHit::Ime),
             Item::Ue(..) => Some(BarHit::Ue),
             Item::Tray(t) => Some(BarHit::Tray(t.key.clone())),
-            Item::Clock(_) | Item::Battery(..) | Item::Net(_) => None,
+            Item::Control(_) => Some(BarHit::ControlCenter),
+            Item::Dnd => Some(BarHit::Dnd),
+            Item::Clock(_) | Item::Battery(..) | Item::Net(_) => Some(BarHit::Status),
         }
     }
 
@@ -171,6 +177,8 @@ impl Item<'_> {
             Item::Ime(t) => ime_box(fonts, t, s),
             Item::Ue(_, t) => px(16.0, s) + t.as_deref().map_or(0.0, |t| px(ICON_GAP, s) + text(t)),
             Item::Tray(_) => px(TRAY_ICON, s),
+            Item::Control(_) => crate::control::bar_glyph_width(s),
+            Item::Dnd => crate::control::bell_width(s),
         };
         w.ceil()
     }
@@ -224,6 +232,8 @@ impl Item<'_> {
                     None => chip(pm, fonts, &t.title, x, y, side, PILL),
                 }
             }
+            Item::Control(open) => crate::control::draw_bar_glyph(pm, x, cy, s, *open),
+            Item::Dnd => crate::control::draw_bell(pm, x, cy, s),
         }
     }
 }
@@ -237,9 +247,14 @@ fn ime_box(fonts: &Fonts, t: &str, s: f32) -> f32 {
 /// are left out, the tray's first.
 fn right(pm: &mut Pixmap, fonts: &mut Fonts, st: &BarState, lang: Lang, s: f32, start: f32, drawn: &mut BarDrawn) {
     let h = pm.height() as f32;
-    let mut items: Vec<Item> = Vec::with_capacity(6 + st.tray.len());
+    let mut items: Vec<Item> = Vec::with_capacity(8 + st.tray.len());
+    // the control-center glyph at the right end, after the clock; the bell before the clock while do not disturb is on
+    items.push(Item::Control(st.center_open));
     if let Some(t) = &st.clock {
         items.push(Item::Clock(clock_text(t, lang)));
+    }
+    if st.dnd {
+        items.push(Item::Dnd);
     }
     if let Some(b) = st.battery {
         items.push(Item::Battery(b, format!("{}%", b.pct.min(100))));
@@ -261,7 +276,12 @@ fn right(pm: &mut Pixmap, fonts: &mut Fonts, st: &BarState, lang: Lang, s: f32, 
     let mut x = w_edge(pm, s);
     for item in &items {
         let pad = item.pad(s);
-        let cell = item.width(fonts, s) + 2.0 * pad;
+        let content = item.width(fonts, s);
+        // an item with nothing to show (a hook drawing nothing) takes no room
+        if content <= 0.0 {
+            continue;
+        }
+        let cell = content + 2.0 * pad;
         let x0 = (x - cell).floor();
         if x0 < start {
             break;
@@ -470,12 +490,14 @@ mod tests {
             workspaces: (1..=4).map(|i| Workspace { id: 10 + i, label: i.to_string(), active: i == 2 }).collect(),
             app: app.into(),
             clock: Some(LocalTime { year: 2026, month: 12, day: 12, weekday: 5, hour: 3, minute: 40 }),
-            battery: Some(Battery { pct: 76, charging: true, full: false }),
+            battery: Some(Battery { pct: 76, charging: true, full: false, plugged: true }),
             net: Some(Net::Wifi { ssid: "lab".into(), bars: 3 }),
             volume: Some(Volume { pct: 40, muted: false }),
             ime: Some(Ime::Hangul),
             tray: vec![tray("Fcitx"), tray("nm")],
             ue: Some(Ue { rndis: "up".into(), core_ok: Some(true), rsrp_dbm: Some(-95), sinr_db: Some(12) }),
+            dnd: true,
+            center_open: false,
         }
     }
 
@@ -534,7 +556,7 @@ mod tests {
         let l = layout(1.0);
         let mut pm = Pixmap::new(1200, 28).unwrap();
         let d = draw_bar(&mut pm, &mut fonts, &BarState::default(), &l);
-        assert!(d.hits.is_empty());
+        assert!(d.hits.iter().all(|h| h.1 == BarHit::ControlCenter), "nothing but the control-center glyph: {:?}", d.hits);
         assert!(pm.pixels().iter().all(|p| p.alpha() == 255));
     }
 
@@ -545,7 +567,7 @@ mod tests {
         let tray = st.tray[0].clone();
         st.tray = (0..32).map(|i| TrayItem { key: TrayKey { service: format!(":1.{i}"), path: "/x".into() }, ..tray.clone() }).collect();
         st.volume = Some(Volume { pct: 150, muted: true });
-        st.battery = Some(Battery { pct: 255, charging: false, full: false });
+        st.battery = Some(Battery { pct: 255, charging: false, full: false, plugged: false });
         st.ue = Some(Ue { rsrp_dbm: Some(i32::MIN), ..Ue::default() });
         let mut empty = Fonts::new(&[], &[]);
         let mut real = testkit::system_fonts();
@@ -599,7 +621,7 @@ mod tests {
             testkit::shot(name, &pm);
         }
         // the other looks of the status items
-        st.battery = Some(Battery { pct: 12, charging: false, full: false });
+        st.battery = Some(Battery { pct: 12, charging: false, full: false, plugged: false });
         st.net = Some(Net::Offline);
         st.volume = Some(Volume { pct: 0, muted: true });
         st.ime = Some(Ime::Latin);

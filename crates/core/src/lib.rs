@@ -1,12 +1,16 @@
 //! Platform-neutral logic of rusty-island. No I/O here: everything is a pure function of its inputs, so it is tested
 //! without a desktop. The platform crates feed events in and carry the effects out.
 
+pub mod activity;
 pub mod bar;
 pub mod companion;
 pub mod config;
+pub mod control;
 pub mod dock;
+pub mod emoji;
 pub mod i18n;
 pub mod island;
+pub mod launcher;
 pub mod menu;
 pub mod paseo;
 pub mod spring;
@@ -56,6 +60,19 @@ pub struct Note {
     pub at: i64,
     /// The app's own picture, when the system has one.
     pub icon: Option<Icon>,
+    /// Linux: the `urgency` hint (Normal elsewhere). Do not disturb lets critical ones through.
+    pub urgency: Urgency,
+    /// Linux: the `desktop-entry` hint without `.desktop` (None elsewhere). Dock badges match it to an app id.
+    pub desktop_entry: Option<String>,
+}
+
+/// A notification's urgency: the spec's `urgency` hint (0 low, 1 normal, 2 critical).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Urgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
 }
 
 /// A picture: premultiplied RGBA, `w` × `h`. Shared between notifications of one app; two are equal when they are

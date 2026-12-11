@@ -397,7 +397,7 @@ impl Reader {
         });
         self.menus.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), props.menu.clone());
         let item = &mut self.items[i];
-        let next = (props.status != "Passive").then(|| props.item(key, item.shown.as_ref().and_then(|s| s.icon.as_ref())));
+        let next = on_bar(&props.status, item.fcitx).then(|| props.item(key, item.shown.as_ref().and_then(|s| s.icon.as_ref())));
         let msg = match (&item.shown, &next) {
             (Some(old), Some(new)) if same(old, new) => return true,
             (None, None) => return true,
@@ -446,6 +446,12 @@ impl Reader {
             eprintln!("rusty-island: tray signal: {e}");
         }
     }
+}
+
+/// Whether the bar shows an item with this `Status`: not a `Passive` one, and not fcitx5's own (`fcitx`: its `Id` is
+/// "Fcitx"), whose 한/EN the bar's IME item shows already. The Fcitx item is still followed for its [`ImeHint`]s.
+fn on_bar(status: &str, fcitx: bool) -> bool {
+    status != "Passive" && !fcitx
 }
 
 /// Whether the bar would show the same: an icon read again with the same pixels counts as the same.
@@ -773,6 +779,14 @@ mod tests {
         let wide = node(0, vec![], (1..1000).map(|id| node(id, vec![], vec![])).collect());
         assert_eq!(menu_items(&wide).len(), MAX_MENU);
         assert!(menu_items(&Value::I32(3)).is_empty());
+    }
+
+    #[test]
+    fn the_fcitx_item_and_passive_ones_stay_off_the_bar() {
+        assert!(on_bar("Active", false));
+        assert!(on_bar("NeedsAttention", false));
+        assert!(!on_bar("Passive", false));
+        assert!(!on_bar("Active", true), "the IME item shows 한/EN already");
     }
 
     #[test]

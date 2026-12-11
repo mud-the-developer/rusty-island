@@ -1,7 +1,7 @@
 //! The notification store: pure logic (ids, replacement, closing, expiry, the cap) and body markup, tested without a bus.
 
 use super::desk::Reason;
-use island_core::{Icon, Note};
+use island_core::{Icon, Note, Urgency};
 
 /// The most notifications the store keeps; past it the oldest close (reason [`Reason::Expired`]).
 pub const CAP: usize = 200;
@@ -27,8 +27,8 @@ pub struct Incoming {
     /// The actions list has a `default` key (a click on the card invokes it).
     pub default_action: bool,
     pub transient: bool,
-    /// Urgency 2: never expires.
-    pub critical: bool,
+    /// The `urgency` hint; critical ones never expire.
+    pub urgency: Urgency,
     /// The call's `expire_timeout` in ms: -1 (the server's choice) and 0 keep it in the list.
     pub expire_timeout: i32,
     /// Unix seconds of arrival.
@@ -38,8 +38,8 @@ pub struct Incoming {
 /// A stored notification.
 #[derive(Debug, Clone)]
 pub struct Entry {
+    /// The note, its `desktop_entry` and `urgency` included.
     pub note: Note,
-    pub desktop_entry: Option<String>,
     pub default_action: bool,
     pub transient: bool,
     /// When it expires, on the store's clock (ms).
@@ -75,18 +75,10 @@ impl Store {
             }
             None => self.next_id(),
         };
-        let expire_after_ms = (n.expire_timeout > 0 && !n.critical).then_some(n.expire_timeout as u64);
-        let note = Note { id: u64::from(id), app: n.app, title: n.title, body: n.body, at: n.at, icon: n.icon };
-        self.entries.insert(
-            0,
-            Entry {
-                note,
-                desktop_entry: n.desktop_entry,
-                default_action: n.default_action,
-                transient: n.transient,
-                deadline: expire_after_ms.map(|ms| now_ms + ms),
-            },
-        );
+        let expire_after_ms = (n.expire_timeout > 0 && n.urgency != Urgency::Critical).then_some(n.expire_timeout as u64);
+        let note =
+            Note { id: u64::from(id), app: n.app, title: n.title, body: n.body, at: n.at, icon: n.icon, urgency: n.urgency, desktop_entry: n.desktop_entry };
+        self.entries.insert(0, Entry { note, default_action: n.default_action, transient: n.transient, deadline: expire_after_ms.map(|ms| now_ms + ms) });
         let dropped = self.entries.drain(self.entries.len().min(CAP)..).map(|e| e.note.id as u32).collect();
         Added { id, expire_after_ms, dropped }
     }
@@ -261,7 +253,7 @@ mod tests {
         assert_eq!(timed.expire_after_ms, Some(5_000));
         assert_eq!(s.notify(0, Incoming { expire_timeout: -1, ..n("d") }, 0).expire_after_ms, None);
         assert_eq!(s.notify(0, Incoming { expire_timeout: 0, ..n("z") }, 0).expire_after_ms, None);
-        assert_eq!(s.notify(0, Incoming { expire_timeout: 5_000, critical: true, ..n("c") }, 0).expire_after_ms, None);
+        assert_eq!(s.notify(0, Incoming { expire_timeout: 5_000, urgency: Urgency::Critical, ..n("c") }, 0).expire_after_ms, None);
         assert!(s.close(timed.id, Reason::Expired, 2_000).is_none(), "too early");
         assert!(s.close(3, Reason::Expired, 99_000).is_none(), "kept notes do not expire");
         assert!(s.close(timed.id, Reason::Expired, 6_000).is_some());
@@ -310,7 +302,7 @@ mod tests {
         let mut s = Store::default();
         let id = s.notify(0, Incoming { desktop_entry: Some("firefox".into()), default_action: true, at: 42, ..n("hi") }, 0).id;
         let e = s.get(id).unwrap();
-        assert_eq!((e.desktop_entry.as_deref(), e.default_action, e.note.at, e.note.title.as_str()), (Some("firefox"), true, 42, "hi"));
+        assert_eq!((e.note.desktop_entry.as_deref(), e.default_action, e.note.at, e.note.title.as_str()), (Some("firefox"), true, 42, "hi"));
     }
 
     #[test]

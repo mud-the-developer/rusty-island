@@ -97,8 +97,11 @@ fn run(tx: &Sender<DeskMsg>, shared: &Sub) {
             return;
         }
         let (etx, events) = mpsc::channel();
+        let ptx = tx.clone();
         let lines = move || {
             for l in BufReader::new(out).lines().map_while(Result::ok) {
+                // W1: source-output events are the microphone's users (privacy.rs)
+                super::privacy::pactl_line(&l, &ptx);
                 if relevant(&l) && etx.send(()).is_err() {
                     return;
                 }
@@ -159,16 +162,18 @@ fn parse_volume(s: &str) -> Option<Volume> {
     Some(Volume { pct, muted: w.any(|t| t == "[MUTED]") })
 }
 
-/// Carries out `op` with `wpctl` (`set-mute … toggle`, `set-volume -l 1.0 … 5%+` / `5%-`) on a short thread. The
-/// subscription reports the result.
+/// Carries out `op` with `wpctl` (`set-mute … toggle`, `set-volume -l 1.0 … 5%+` / `5%-` / `0.42`) on a short
+/// thread. The subscription reports the result.
 pub(super) fn act(op: VolumeOp) {
-    let args: &[&str] = match op {
-        VolumeOp::ToggleMute => &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
-        VolumeOp::Up => &["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"],
-        VolumeOp::Down => &["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%-"],
+    let step = |s: &str| ["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", s].map(String::from).to_vec();
+    let args: Vec<String> = match op {
+        VolumeOp::ToggleMute => ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"].map(String::from).to_vec(),
+        VolumeOp::Up => step("5%+"),
+        VolumeOp::Down => step("5%-"),
+        VolumeOp::Set(pct) => step(&format!("{:.2}", f64::from(pct.min(100)) / 100.0)),
     };
     let run = move || {
-        let status = Command::new("wpctl").args(args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let status = Command::new("wpctl").args(&args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         match status {
             Ok(s) if s.success() => {}
             Ok(s) => eprintln!("rusty-island: wpctl {}: {s}", args.join(" ")),

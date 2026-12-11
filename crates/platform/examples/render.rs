@@ -56,7 +56,8 @@ fn song(playing: bool, art: bool) -> Media {
 /// A few made-up notifications, newest first.
 fn notes_snap() -> Snapshot {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-    let n = |id, app: &str, title: &str, body: &str, ago| Note { id, app: app.into(), title: title.into(), body: body.into(), at: now - ago, icon: None };
+    let n =
+        |id, app: &str, title: &str, body: &str, ago| Note { id, app: app.into(), title: title.into(), body: body.into(), at: now - ago, ..Note::default() };
     Snapshot {
         app: "Code".into(),
         title: "main.rs — rusty-island".into(),

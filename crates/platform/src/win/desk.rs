@@ -312,7 +312,7 @@ fn note(id: u32, n: &UserNotification) -> windows::core::Result<Note> {
         Some((t, rest)) => (island_core::text::one_line(&[t]), island_core::text::one_line(rest)),
         None => (String::new(), String::new()),
     };
-    Ok(Note { id: u64::from(id), app, title, body, at, icon: None })
+    Ok(Note { id: u64::from(id), app, title, body, at, icon: None, ..Note::default() })
 }
 
 /// The side of a cached logo: enough for a 30 px square at 200 %.

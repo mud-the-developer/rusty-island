@@ -1,7 +1,10 @@
 //! The dock's state (Linux): the pinned apps, then the running unpinned ones, folded from niri's windows; and which
 //! window a click focuses. The renderer is `island_draw::draw_dock`.
+//!
+//! Milestone 4 (W3 owns this file; the types above `fold` other than [`DockItem::badge`] and [`Badges`]'s method
+//! signatures are frozen): magnification, unread badges, the right-click menu, drag to reorder.
 
-use crate::Icon;
+use crate::{Icon, Note, i18n::Lang, menu::MenuItem};
 use std::{collections::HashMap, time::Duration};
 
 /// A niri window as the dock needs it (no title).
@@ -39,6 +42,8 @@ pub struct DockItem {
     pub focused: bool,
     /// This app's windows, the most recently focused first; empty when it is not running.
     pub windows: Vec<u64>,
+    /// Unread notifications of this app (0: no badge). Filled by [`Badges::fill`], not by [`fold`].
+    pub badge: u32,
 }
 
 impl DockItem {
@@ -74,6 +79,7 @@ pub fn fold(pins: &[String], windows: &[NiriWindow], focused: Option<u64>, looks
             pinned,
             focused: focused.is_some_and(|f| wins.iter().any(|w| w.id == f)),
             windows: wins.iter().map(|w| w.id).collect(),
+            badge: 0,
         }
     };
     let mut items: Vec<DockItem> = Vec::with_capacity(pins.len() + groups.len());
@@ -106,6 +112,73 @@ pub fn click_target(item: &DockItem, focused: Option<u64>) -> Option<u64> {
     // the next id above the focused one, else the smallest (wrapping)
     let next = item.windows.iter().copied().filter(|&w| w > f).min();
     next.or_else(|| item.windows.iter().copied().min())
+}
+
+/// Which notifications are unread per app, for the dock's badges: a note is unread until its app gets focus. Lives in
+/// the Linux backend's `Desk`, updated on every notes or windows change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Badges {
+    // contract stub (W3): fields are W3's
+}
+
+impl Badges {
+    /// The notes, niri's windows or the focused window changed: notes of the focused window's app count as read
+    /// (now and while it keeps focus). True when a badge may have changed (the dock is redrawn).
+    pub fn update(&mut self, notes: &[Note], windows: &[NiriWindow], focused: Option<u64>) -> bool {
+        // contract stub (W3): no badges yet
+        let _ = (notes, windows, focused);
+        false
+    }
+
+    /// Sets each item's [`DockItem::badge`]: its unread notes, matched by `desktop_entry` or the app name to the app id
+    /// without case.
+    pub fn fill(&self, items: &mut [DockItem], notes: &[Note]) {
+        // contract stub (W3): no badges yet
+        let _ = (items, notes);
+    }
+}
+
+/// The magnification of each icon for the cursor at `cursor` (None: not hovered), all in the same units as
+/// `centres` (the icons' resting centres) and `pitch` (their spacing): 1.5 at the cursor, falling off over two
+/// neighbours, 1.0 elsewhere.
+#[must_use]
+pub fn magnify(centres: &[f32], cursor: Option<f32>, pitch: f32) -> Vec<f32> {
+    let _ = (centres, cursor, pitch);
+    todo!("contract stub (W3)")
+}
+
+/// What the dock's right-click menu does. W3 may change this enum freely (no other caller).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockAction {
+    NewWindow,
+    /// niri `CloseWindow` on the app's most recent window.
+    Close,
+    /// Every window of the app ("Close all" when it has more than one).
+    CloseAll,
+    Pin,
+    Unpin,
+}
+
+/// The right-click menu of `item`: "New window", "Close" / "Close all", "Pin" / "Unpin", in `lang`.
+#[must_use]
+pub fn menu(item: &DockItem, lang: Lang) -> Vec<MenuItem> {
+    let _ = (item, lang);
+    todo!("contract stub (W3)")
+}
+
+/// The action of menu item `id` (from [`menu`]).
+#[must_use]
+pub fn action(id: i32) -> Option<DockAction> {
+    let _ = id;
+    todo!("contract stub (W3)")
+}
+
+/// The pins after dragging `items[from]` to position `to` among the items: pinned ones move within the pins; an
+/// unpinned one dropped into the pinned range is pinned there.
+#[must_use]
+pub fn reorder(pins: &[String], items: &[DockItem], from: usize, to: usize) -> Vec<String> {
+    let _ = (pins, items, from, to);
+    todo!("contract stub (W3)")
 }
 
 #[cfg(test)]

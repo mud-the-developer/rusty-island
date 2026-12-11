@@ -1,32 +1,52 @@
 //! The Linux backend (niri and other wlroots-style compositors): layer-shell surfaces on one output (the island at
-//! the top centre, and with `[bar]` / `[dock]` the bar across the top and the dock at the bottom, see `panels`),
+//! the top centre, and with `[bar]` / `[dock]` the bar across the top and the dock at the bottom, see `panels` and `dockpanel`),
 //! frames drawn only while something moves or changes, and reader threads for niri, notifications, MPRIS and the
 //! bar's sources (`desk`).
+//!
+//! Milestone 4's slices hook in here at fixed points (each hook lives in its owner's file; this file is Main's):
+//! W1 activities and 5G (`activity`, `backlight`, `privacy`, `uesse`), W2 the control center (`control`, `wifi`,
+//! `bt`, `profiles`), W3 the dock (`dockpanel`, `pins`), W4 the launcher (`keyboard`, `launcher`, `prompt`).
 
+pub mod activity;
 pub mod audio;
+mod backlight;
+mod bt;
 pub mod cli;
 pub mod clock;
+pub mod control;
 pub mod desk;
 pub mod desktop;
+pub mod dockpanel;
 pub mod fonts;
 pub mod icons;
 pub mod ime;
+mod keyboard;
+pub mod launcher;
 pub mod mpris;
 pub mod net;
 pub mod niri;
 pub mod notes;
 pub mod notify;
 mod panels;
+pub mod pins;
+mod popup;
 pub mod power;
+mod privacy;
+mod profiles;
+mod prompt;
 pub mod scale;
 mod surface;
 pub mod svgicon;
 pub mod tray;
 pub mod ue;
+mod uesse;
+mod wifi;
 
 use self::{
     desk::{Control, Desk, DeskCtl, DeskMsg, MediaOp, Reason, StartError},
-    panels::{Bar, Dock, Menu, MenuAsk},
+    dockpanel::Dock,
+    panels::Bar,
+    popup::{MenuAsk, PopupMenu},
     scale::{Map, Scale120},
     surface::Surface,
 };
@@ -34,6 +54,7 @@ use crate::Island;
 use island_core::{
     Note, Snapshot,
     island::{AppEvent, Effect},
+    launcher::Command,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -52,7 +73,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
-        pointer::{AxisScroll, BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager},
+        pointer::{AxisScroll, BTN_LEFT, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager},
     },
     shell::{
         WaylandSurface,
@@ -120,6 +141,10 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
     let fractional = globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, Own).ok().zip(globals.bind::<WpViewporter, _, _>(&qh, 1..=1, Own).ok());
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let handle = event_loop.handle();
+    // W4: colour emoji for the text renderer
+    if let Some(spec) = launcher::emoji_font() {
+        island.fonts_mut().set_emoji(&spec);
+    }
 
     // an empty desk first: whatever the readers find from now on is news, the notification that started us too
     let mut desk = Desk::default();
@@ -163,8 +188,13 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
         surface: None,
         bar: None,
         dock: None,
-        menu: None,
+        popup: None,
         menu_ask: None,
+        live: activity::Live::default(),
+        center: control::Center::default(),
+        launcher: launcher::Launcher::default(),
+        prompt: prompt::Prompt::default(),
+        keyboard: keyboard::Keyboard::new(&globals, &qh),
         pointer: None,
         hovered: false,
         wheel: Wheel::default(),
@@ -236,10 +266,18 @@ struct App {
     bar: Option<Bar>,
     /// The dock (`[dock] enabled`).
     dock: Option<Dock>,
-    /// The open tray menu.
-    menu: Option<Menu>,
-    /// The tray menu a right click asked for and waits for.
+    /// The open popup (a tray item's menu, a dock app's menu).
+    popup: Option<PopupMenu>,
+    /// The tray menu a click asked for and waits for.
     menu_ask: Option<MenuAsk>,
+    /// W1: the activities' main-thread state.
+    live: activity::Live,
+    /// W2: the control center.
+    center: control::Center,
+    /// W4: the launcher, the password prompt, the keyboard.
+    launcher: launcher::Launcher,
+    prompt: prompt::Prompt,
+    keyboard: keyboard::Keyboard,
     pointer: Option<Pointer>,
     /// Whether the pointer is on the pill.
     hovered: bool,
@@ -266,7 +304,12 @@ enum On {
     Island,
     Bar,
     Dock,
-    Menu,
+    Popup,
+    /// W2's surfaces.
+    Control,
+    /// W4's surfaces.
+    Launcher,
+    Prompt,
 }
 
 struct Pointer {
@@ -301,6 +344,19 @@ impl App {
         for fx in self.island.event(e) {
             self.effect(fx);
         }
+        self.keep_ticking();
+        self.animate();
+    }
+
+    /// W1 changed `self.island.activities`: tick while one waits for its deadline, and draw what it shows.
+    #[allow(dead_code, reason = "W1's activity glue calls it")]
+    fn activities_changed(&mut self) {
+        self.keep_ticking();
+        self.animate();
+    }
+
+    /// Starts the `Tick` timer while the island waits for a deadline.
+    fn keep_ticking(&mut self) {
         if self.island.waiting() && self.tick.is_none() {
             let tick = self.handle.insert_source(Timer::from_duration(TICK), |_, (), app: &mut App| {
                 if app.island.waiting() {
@@ -316,7 +372,6 @@ impl App {
             });
             self.tick = tick.ok();
         }
-        self.animate();
     }
 
     fn effect(&mut self, fx: Effect) {
@@ -363,8 +418,8 @@ impl App {
                     self.ctl.workspace(action);
                 }
             }
-            // the control center (palette) arrives in milestone 2
-            Effect::OpenControlCenter => {}
+            // W2
+            Effect::OpenControlCenter => self.toggle_center(),
         }
     }
 
@@ -401,7 +456,15 @@ impl App {
                 }
             }
             DeskMsg::Control(Control::Clear) => self.event(AppEvent::ClearNotes),
+            DeskMsg::Control(Control::Launcher) => self.toggle_launcher(),
+            DeskMsg::Control(Control::Osd(kind)) => self.osd(kind),
             DeskMsg::TrayMenu(key, items) => self.open_menu(key, items),
+            DeskMsg::Activity(m) => self.activity_msg(m),
+            DeskMsg::Center(m) => self.center_msg(m),
+            DeskMsg::Dock(m) => self.dock_msg(m),
+            DeskMsg::Launcher(m) => self.launcher_msg(m),
+            DeskMsg::Password { ssid, psk } => self.wifi_password(ssid, psk),
+            DeskMsg::Inject(n) => self.ctl.inject_note(n),
             // asked at a scale the dock has left: its reply may land after the one at the current scale
             DeskMsg::DockIcons(px, _) if !self.dock_wants(px) => {}
             part => {
@@ -413,6 +476,8 @@ impl App {
                         }
                     }
                 }
+                // W1: the volume, brightness, input method and battery triggers see the old and the new value
+                self.activity_part(&part);
                 let c = self.desk.apply(part);
                 if c.island {
                     self.publish();
@@ -423,7 +488,33 @@ impl App {
                 if c.dock {
                     self.update_dock();
                 }
+                if c.control {
+                    self.center_changed();
+                }
             }
+        }
+    }
+
+    /// Do not disturb on or off (the control center's button, the launcher's command): banners stop (critical ones
+    /// still drop down), the bar shows the bell.
+    fn set_dnd(&mut self, on: bool) {
+        self.event(AppEvent::SetDnd(on));
+        if self.desk.parts.dnd != on {
+            self.desk.parts.dnd = on;
+            self.draw_bar();
+            self.center_changed();
+        }
+    }
+
+    /// Carries out a launcher command through its owner.
+    #[allow(dead_code, reason = "W4's launcher calls it")]
+    fn run_command(&mut self, c: Command) {
+        match c {
+            Command::UeLogs(start) => self.ctl.ue_logs(start),
+            Command::Lock => self.ctl.lock(),
+            Command::Overview => self.ctl.overview(),
+            Command::ToggleDnd => self.set_dnd(!self.island.state.dnd),
+            Command::Profile(p) => self.ctl.set_profile(p),
         }
     }
 
@@ -490,10 +581,13 @@ impl App {
         self.surface = Some(IslandSurface { layer, s });
     }
 
-    /// Takes the surfaces down (their output went away), the menu first: it is the bar's popup.
+    /// Takes the surfaces down (their output went away), the popup first: it is the bar's or the dock's.
     fn close(&mut self) {
-        self.close_menu();
+        self.close_popup();
         self.menu_ask = None;
+        self.close_center();
+        self.close_launcher();
+        self.close_prompt();
         self.surface = None;
         self.dock = None;
         self.bar = None;
@@ -513,8 +607,14 @@ impl App {
             Some(On::Bar)
         } else if self.dock.as_ref().is_some_and(|d| pick(&d.s)) {
             Some(On::Dock)
-        } else if self.menu.as_ref().is_some_and(|m| pick(&m.s)) {
-            Some(On::Menu)
+        } else if self.popup.as_ref().is_some_and(|m| pick(&m.s)) {
+            Some(On::Popup)
+        } else if self.center.find(&pick) {
+            Some(On::Control)
+        } else if self.launcher.find(&pick) {
+            Some(On::Launcher)
+        } else if self.prompt.find(&pick) {
+            Some(On::Prompt)
         } else {
             None
         }
@@ -526,7 +626,10 @@ impl App {
             On::Island => self.rescale(scale120),
             On::Bar => self.rescale_bar(scale120),
             On::Dock => self.rescale_dock(scale120),
-            On::Menu => self.rescale_menu(scale120),
+            On::Popup => self.rescale_popup(scale120),
+            On::Control => self.rescale_center(scale120),
+            On::Launcher => self.rescale_launcher(scale120),
+            On::Prompt => self.rescale_prompt(scale120),
         }
     }
 
@@ -681,6 +784,11 @@ impl CompositorHandler for App {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: wl_output::Transform) {}
 
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, time: u32) {
+        // W3: the dock's magnification moves on its own frame callbacks (V13)
+        if self.dock.as_ref().is_some_and(|d| d.s.is(surface)) {
+            self.dock_frame(time);
+            return;
+        }
         let Some(l) = self.surface.as_mut().filter(|l| l.s.is(surface)) else { return };
         let dt = l.s.last_time.map_or(16.0, |t| time.wrapping_sub(t) as f32).min(50.0);
         l.s.last_time = Some(time);
@@ -712,12 +820,19 @@ impl OutputHandler for App {
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        // R1: any of them made again means all of them, in order
-        if self.find(|s| s.is(layer.wl_surface())).is_some()
-            && let Some(output) = self.output.clone()
-        {
-            self.close();
-            self.place(Some(&output));
+        match self.find(|s| s.is(layer.wl_surface())) {
+            // the passing ones just close
+            Some(On::Control) => self.close_center(),
+            Some(On::Launcher) => self.close_launcher(),
+            Some(On::Prompt) => self.close_prompt(),
+            Some(On::Popup) | None => {}
+            // R1: any of the others made again means all of them, in order
+            Some(On::Island | On::Bar | On::Dock) => {
+                if let Some(output) = self.output.clone() {
+                    self.close();
+                    self.place(Some(&output));
+                }
+            }
         }
     }
 
@@ -731,22 +846,25 @@ impl LayerShellHandler for App {
             }
             Some(On::Bar) => self.bar_configured(config.new_size.0),
             Some(On::Dock) => self.dock_configured(),
-            Some(On::Menu) | None => {}
+            Some(On::Control) => self.center_configured(layer, config),
+            Some(On::Launcher) => self.launcher_configured(layer, config),
+            Some(On::Prompt) => self.prompt_configured(layer, config),
+            Some(On::Popup) | None => {}
         }
     }
 }
 
 impl PopupHandler for App {
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, _: PopupConfigure) {
-        if let Some(m) = self.menu.as_mut().filter(|m| m.is(popup)) {
+        if let Some(m) = self.popup.as_mut().filter(|m| m.is(popup)) {
             m.s.configured = true;
-            self.draw_menu();
+            self.draw_popup();
         }
     }
 
     fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
-        if self.menu.as_ref().is_some_and(|m| m.is(popup)) {
-            self.close_menu();
+        if self.popup.as_ref().is_some_and(|m| m.is(popup)) {
+            self.close_popup();
         }
     }
 }
@@ -759,6 +877,10 @@ impl SeatHandler for App {
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
+        // W4: the launcher's and the prompt's keyboard
+        if capability == Capability::Keyboard {
+            self.keyboard_seat(qh, &seat);
+        }
         if capability == Capability::Pointer
             && self.pointer.is_none()
             && let Ok(wl) = self.seats.get_pointer(qh, &seat)
@@ -769,6 +891,9 @@ impl SeatHandler for App {
     }
 
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard {
+            self.keyboard_gone(&seat);
+        }
         if capability == Capability::Pointer
             && let Some(p) = self.pointer.take_if(|p| p.seat == seat)
         {
@@ -777,7 +902,8 @@ impl SeatHandler for App {
             }
             p.wl.release();
             self.motion(None);
-            self.unhover();
+            self.dock_unhover();
+            self.popup_unhover();
         }
     }
 
@@ -795,12 +921,12 @@ impl PointerHandler for App {
                         shape.set_shape(serial, Shape::Default);
                     }
                 }
-                PointerEventKind::Press { .. } if on != On::Menu => {
-                    // R2: a click anywhere else on ours closes the open menu, and does only that; a menu still on its
+                PointerEventKind::Press { .. } if on != On::Popup => {
+                    // R2: a click anywhere else on ours closes the open popup, and does only that; a menu still on its
                     // way is not wanted any more either
                     self.menu_ask = None;
-                    if self.menu.is_some() {
-                        self.close_menu();
+                    if self.popup.is_some() {
+                        self.close_popup();
                         continue;
                     }
                 }
@@ -810,7 +936,10 @@ impl PointerHandler for App {
                 On::Island => self.island_pointer(e),
                 On::Bar => self.bar_pointer(e),
                 On::Dock => self.dock_pointer(e),
-                On::Menu => self.menu_pointer(e),
+                On::Popup => self.popup_pointer(e),
+                On::Control => self.center_pointer(e),
+                On::Launcher => self.launcher_pointer(e),
+                On::Prompt => self.prompt_pointer(e),
             }
         }
     }
@@ -838,7 +967,8 @@ impl App {
                     self.event(e);
                 }
             }
-            // the right button waits for the control center (milestone 2)
+            // W2: the right button opens the control center
+            PointerEventKind::Press { button: BTN_RIGHT, .. } => self.island_secondary(),
             PointerEventKind::Press { .. } | PointerEventKind::Release { .. } => {}
         }
     }
@@ -870,7 +1000,7 @@ mod tests {
 
     #[test]
     fn deadlines_of_notes_closed_elsewhere_are_dropped() {
-        let note = |id| Note { id, app: "a".into(), title: "t".into(), body: String::new(), at: 0, icon: None };
+        let note = |id| Note { id, app: "a".into(), title: "t".into(), ..Note::default() };
         let mut gone = stale([1, 2, 3, 4].into_iter(), &[note(2), note(4), note(9)]);
         gone.sort_unstable();
         assert_eq!(gone, [1, 3]);

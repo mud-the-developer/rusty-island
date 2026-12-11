@@ -276,6 +276,11 @@ pub(super) fn spawn_command(argv: Vec<String>) {
     short("niri-spawn", move || action(json!({ "Spawn": { "command": argv } })));
 }
 
+/// Runs niri action `a` (its JSON, as `{"ToggleOverview": {}}`) on a short thread named `name`.
+pub fn act(name: &str, a: Value) {
+    short(name, move || action(a));
+}
+
 fn short(name: &str, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
     let name = name.to_string();
     let label = name.clone();

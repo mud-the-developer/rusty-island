@@ -32,6 +32,8 @@ pub struct Fonts {
     regular: Vec<FontRef<'static>>,
     bold: Vec<FontRef<'static>>,
     cache: HashMap<(Weight, usize, u16, u16), Option<Raster>>,
+    /// The colour emoji fallback for characters neither chain has (W4: `emoji.rs`).
+    emoji: crate::emoji::ColorFont,
 }
 
 fn load(specs: &[FontSpec]) -> Vec<FontRef<'static>> {
@@ -56,7 +58,12 @@ impl Fonts {
         if bold.is_empty() {
             bold = regular.clone();
         }
-        Self { regular, bold, cache: HashMap::new() }
+        Self { regular, bold, cache: HashMap::new(), emoji: crate::emoji::ColorFont::default() }
+    }
+
+    /// Uses the colour emoji font at `spec` (NotoColorEmoji's CBDT) for characters neither chain has.
+    pub fn set_emoji(&mut self, spec: &FontSpec) {
+        self.emoji = crate::emoji::ColorFont::load(spec);
     }
 
     #[must_use]
@@ -84,7 +91,10 @@ impl Fonts {
     fn advances(&self, s: &str, px: f32, w: Weight) -> Vec<(char, f32)> {
         s.chars()
             .map(|c| {
-                let adv = self.face_for(w, c).map_or(0.0, |(i, g)| self.chain(w)[i].as_scaled(PxScale::from(px)).h_advance(g));
+                // W4: a character no face has may be a colour emoji
+                let adv = self
+                    .face_for(w, c)
+                    .map_or_else(|| self.emoji.advance(c, px).unwrap_or(0.0), |(i, g)| self.chain(w)[i].as_scaled(PxScale::from(px)).h_advance(g));
                 (c, adv)
             })
             .collect()
@@ -113,7 +123,13 @@ impl Fonts {
     pub fn draw(&mut self, pm: &mut Pixmap, s: &str, x: f32, y: f32, px: f32, w: Weight, color: Rgba) -> f32 {
         let mut pen = x;
         for c in s.chars() {
-            let Some((face, g)) = self.face_for(w, c) else { continue };
+            let Some((face, g)) = self.face_for(w, c) else {
+                // W4: a character no face has may be a colour emoji
+                if let Some(adv) = self.emoji.draw(pm, c, pen, y, px) {
+                    pen += adv;
+                }
+                continue;
+            };
             let font = self.chain(w)[face].clone();
             let scaled = font.as_scaled(PxScale::from(px));
             let adv = scaled.h_advance(g);

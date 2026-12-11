@@ -60,9 +60,10 @@ on top of it, open or not.
   missing (no battery, no fcitx5, the dashboard idle or down) is left out.
 - **Volume**: click mutes or unmutes; the wheel turns it up or down by 5 %.
 - **한/EN**: click switches fcitx5 between Hangul and English.
-- **Tray**: rusty-island is the tray host for apps that show a tray icon (fcitx5, for one). Left click activates the
-  icon, middle click does its second action, right click opens its menu (left click too, for icons that are only a
-  menu). The menu closes when you pick an entry, click anywhere else or right-click again.
+- **Tray**: rusty-island is the tray host for apps that show a tray icon. Left click activates the icon, middle click
+  does its second action, right click opens its menu (left click too, for icons that are only a menu). The menu
+  closes when you pick an entry, click anywhere else or right-click again. fcitx5's own icon is left out: 한/EN
+  stands for it.
 - **UE**: link, core ping and RSRP from the ue2-gui dashboard, shown while it collects logs. Click opens the dashboard
   in the browser.
 

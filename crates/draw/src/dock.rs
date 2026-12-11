@@ -217,7 +217,7 @@ mod tests {
     use crate::testkit;
 
     fn item(app_id: &str, windows: &[u64], focused: bool, icon: Option<Icon>) -> DockItem {
-        DockItem { app_id: app_id.into(), name: app_id.into(), icon, pinned: true, focused, windows: windows.to_vec() }
+        DockItem { app_id: app_id.into(), name: app_id.into(), icon, pinned: true, focused, windows: windows.to_vec(), badge: 0 }
     }
 
     #[test]
