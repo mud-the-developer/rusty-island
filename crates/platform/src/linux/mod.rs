@@ -73,6 +73,8 @@ const TICK: Duration = Duration::from_millis(200);
 const DEMO: Duration = Duration::from_millis(2_500);
 /// Touchpad scrolling (no wheel steps): logical px of travel per workspace.
 const SMOOTH_STEP: f64 = 40.0;
+/// How long a clicked notification waits for its activation token before it opens without one.
+const TOKEN_WAIT: Duration = Duration::from_millis(500);
 
 /// Runs the island until the compositor goes away. `demo` shows a made-up notification now and then. Returns the
 /// process exit code: 0 when the compositor closed the connection, 1 without a usable Wayland display or session
@@ -298,6 +300,11 @@ impl App {
                     };
                     activation.request_token(&self.qh, data);
                     self.opening.push(Opening { id, closes: Vec::new() });
+                    // a compositor that never answers must not keep the note from opening (and closing)
+                    let _ = self.handle.insert_source(Timer::from_duration(TOKEN_WAIT), move |_, (), app: &mut App| {
+                        app.opened(id, None);
+                        TimeoutAction::Drop
+                    });
                 }
                 _ => self.ctl.open(id, None),
             },
@@ -524,13 +531,14 @@ impl App {
         }
     }
 
-    /// A clicked notification's token came (or there is none): open it, then close it as the reducer asked.
+    /// A clicked notification's token came, or the wait for it ended: open it (the store still has it), then close
+    /// it as the reducer asked. Only the first of the two counts.
     fn opened(&mut self, id: u64, token: Option<String>) {
+        let Some(i) = self.opening.iter().position(|o| o.id == id) else { return };
+        let closes = self.opening.remove(i).closes;
         self.ctl.open(id, token);
-        if let Some(i) = self.opening.iter().position(|o| o.id == id) {
-            for reason in self.opening.remove(i).closes {
-                self.dismiss(id, reason);
-            }
+        for reason in closes {
+            self.dismiss(id, reason);
         }
     }
 }
