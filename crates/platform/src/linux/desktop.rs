@@ -69,7 +69,7 @@ pub fn exec_argv(id: &str) -> Option<Vec<String>> {
 }
 
 /// Resolves each of `app_ids` to its [`AppLook`] (`Name=`, `Icon=` through the icon theme at `px`, PNG or SVG) on a
-/// short thread, and sends them as one [`DeskMsg::DockIcons`].
+/// short thread, and sends them as one [`DeskMsg::DockIcons`] tagged with `px`.
 pub(super) fn looks(app_ids: Vec<String>, px: u32, tx: Sender<DeskMsg>) {
     let run = move || {
         let looks = app_ids
@@ -86,7 +86,7 @@ pub(super) fn looks(app_ids: Vec<String>, px: u32, tx: Sender<DeskMsg>) {
                 AppLook { app_id: id, name, icon }
             })
             .collect();
-        let _ = tx.send(DeskMsg::DockIcons(looks));
+        let _ = tx.send(DeskMsg::DockIcons(px, looks));
     };
     if let Err(e) = std::thread::Builder::new().name("dock-icons".into()).spawn(run) {
         eprintln!("rusty-island: no thread: {e}");

@@ -158,13 +158,19 @@ impl Tray {
             // whether it wants an update is moot: the layout is read right after
             let _ = conn.call_method(Some(dest), path.as_str(), Some(MENU), "AboutToShow", &0i32);
             let _ = conn.call_method(Some(dest), path.as_str(), Some(MENU), "Event", &(0i32, "opened", Value::from(0i32), now()));
-            let reply =
-                conn.call_method(Some(dest), path.as_str(), Some(MENU), "GetLayout", &(0i32, -1i32, MENU_PROPS.as_slice())).map_err(|e| e.to_string())?;
-            let body = reply.body();
-            let layout: Structure = body.deserialize().map_err(|e| e.to_string())?;
-            let items = layout.fields().get(1).map(menu_items).unwrap_or_default();
+            let layout = || -> zbus::Result<Vec<MenuItem>> {
+                let reply = conn.call_method(Some(dest), path.as_str(), Some(MENU), "GetLayout", &(0i32, -1i32, MENU_PROPS.as_slice()))?;
+                let body = reply.body();
+                let layout: Structure = body.deserialize()?;
+                Ok(layout.fields().get(1).map(menu_items).unwrap_or_default())
+            };
+            // unread, the menu still comes back empty: the main thread then sends the "closed" that "opened" wants
+            let (items, res) = match layout() {
+                Ok(items) => (items, Ok(())),
+                Err(e) => (Vec::new(), Err(format!("GetLayout on {dest}{path}: {e}"))),
+            };
             let _ = tx.send(DeskMsg::TrayMenu(key, items));
-            Ok(())
+            res
         });
     }
 
@@ -373,9 +379,12 @@ impl Reader {
             }
             return true;
         }
-        let Some(props) = Props::read(&self.conn, &key) else {
+        let props = match Props::read(&self.conn, &key) {
+            Ok(props) => props,
             // gone before it could be read, or no item at all
-            return known.is_none_or(|i| self.drop_item(i));
+            Err(e) if not_there(&e) => return known.is_none_or(|i| self.drop_item(i)),
+            // slow (a timeout while it is busy) or odd: it stays as shown and is read again on its next signal
+            Err(_) => return true,
         };
         let i = known.unwrap_or_else(|| {
             let fcitx = props.id == FCITX;
@@ -465,11 +474,11 @@ struct Props {
 }
 
 impl Props {
-    /// Item `key`'s properties; None when it does not answer for its `Status`.
-    fn read(conn: &Connection, key: &TrayKey) -> Option<Self> {
-        let status = get::<String>(conn, key, "Status")?;
+    /// Item `key`'s properties; Err when it does not answer for its `Status`.
+    fn read(conn: &Connection, key: &TrayKey) -> zbus::Result<Self> {
+        let status = try_get::<String>(conn, key, "Status")?;
         let menu = get::<OwnedObjectPath>(conn, key, "Menu").map(|p| p.to_string()).filter(|p| p != "/" && p != "/NO_DBUSMENU");
-        Some(Self {
+        Ok(Self {
             id: get(conn, key, "Id").unwrap_or_default(),
             title: get(conn, key, "Title").unwrap_or_default(),
             status,
@@ -499,9 +508,28 @@ fn get<T>(conn: &Connection, key: &TrayKey, name: &str) -> Option<T>
 where
     T: Type + for<'de> zbus::export::serde::Deserialize<'de>,
 {
-    let reply = conn.call_method(Some(key.service.as_str()), key.path.as_str(), Some(PROPS), "Get", &(ITEM, name)).ok()?;
+    try_get(conn, key, name).ok()
+}
+
+/// Property `name` of item `key`, typed, or why not.
+fn try_get<T>(conn: &Connection, key: &TrayKey, name: &str) -> zbus::Result<T>
+where
+    T: Type + for<'de> zbus::export::serde::Deserialize<'de>,
+{
+    let reply = conn.call_method(Some(key.service.as_str()), key.path.as_str(), Some(PROPS), "Get", &(ITEM, name))?;
     let body = reply.body();
-    body.deserialize::<as_value::Deserialize<T>>().ok().map(|v| v.0)
+    Ok(body.deserialize::<as_value::Deserialize<T>>()?.0)
+}
+
+/// Whether `e` says the item is not there (its name has no owner, or no item at its path); a timeout does not.
+fn not_there(e: &zbus::Error) -> bool {
+    matches!(e, zbus::Error::MethodError(name, ..) if matches!(
+        name.as_str(),
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.UnknownMethod"
+    ))
 }
 
 /// The `IconPixmap` to show: the largest of at most `max` px, else the smallest (scaled down), as premultiplied RGBA.

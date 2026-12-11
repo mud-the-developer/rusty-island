@@ -402,6 +402,8 @@ impl App {
             }
             DeskMsg::Control(Control::Clear) => self.event(AppEvent::ClearNotes),
             DeskMsg::TrayMenu(key, items) => self.open_menu(key, items),
+            // asked at a scale the dock has left: its reply may land after the one at the current scale
+            DeskMsg::DockIcons(px, _) if !self.dock_wants(px) => {}
             part => {
                 if let DeskMsg::Notes(notes) = &part {
                     // closed elsewhere (CloseNotification, the cap, replacement): their deadlines go with them

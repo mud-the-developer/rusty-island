@@ -46,8 +46,9 @@ pub enum DeskMsg {
     TrayMenu(TrayKey, Vec<MenuItem>),
     /// niri's windows (every output) and the focused one, when either changed. From `niri.rs`.
     Windows(Vec<NiriWindow>, Option<u64>),
-    /// Names and icons for the dock that [`DeskCtl::request_dock_icons`] asked for. From `desktop.rs`.
-    DockIcons(Vec<AppLook>),
+    /// Names and icons for the dock that [`DeskCtl::request_dock_icons`] asked for at the px it carries. From
+    /// `desktop.rs`.
+    DockIcons(u32, Vec<AppLook>),
 }
 
 /// A tray change.
@@ -195,8 +196,9 @@ impl Desk {
         let p = &mut self.parts;
         match msg {
             DeskMsg::Niri(n) => {
-                let c = swap(&mut self.niri, n);
-                Changed { island: c, bar: c, dock: false }
+                // the bar shows the workspaces and the app, not the title
+                let bar = self.niri.workspaces != n.workspaces || self.niri.app != n.app;
+                Changed { island: swap(&mut self.niri, n), bar, dock: false }
             }
             DeskMsg::Notes(n) => island(swap(&mut self.notes, n)),
             DeskMsg::Media(m) => island(swap(&mut self.media, m)),
@@ -223,7 +225,7 @@ impl Desk {
                 let c = swap(&mut self.windows, w);
                 dock(swap(&mut self.focused_window, f) | c)
             }
-            DeskMsg::DockIcons(looks) => {
+            DeskMsg::DockIcons(_, looks) => {
                 let mut c = false;
                 for l in looks {
                     let key = l.app_id.to_lowercase();
@@ -520,7 +522,11 @@ mod tests {
         assert_eq!(d.apply(DeskMsg::Notes(Vec::new())), Changed::default());
         assert_eq!(d.apply(DeskMsg::Media(Some(Media::default()))), island);
         assert_eq!(d.apply(DeskMsg::Media(Some(Media::default()))), Changed::default());
-        assert_eq!(d.apply(DeskMsg::Niri(NiriState { title: "t".into(), ..NiriState::default() })), Changed { bar: true, ..island });
+        assert_eq!(d.apply(DeskMsg::Niri(NiriState { title: "t".into(), ..NiriState::default() })), island, "a title is not on the bar");
+        let firefox = NiriState { app: "Firefox".into(), title: "t".into(), ..NiriState::default() };
+        assert_eq!(d.apply(DeskMsg::Niri(firefox.clone())), Changed { bar: true, ..island });
+        let ws = NiriState { workspaces: vec![NiriWorkspace { id: 1, ..NiriWorkspace::default() }], ..firefox };
+        assert_eq!(d.apply(DeskMsg::Niri(ws)), Changed { bar: true, ..island });
         assert_eq!(d.apply(DeskMsg::Expire { id: 1, after_ms: 5 }), Changed::default());
         assert_eq!(d.apply(DeskMsg::Control(Control::Clear)), Changed::default());
         assert_eq!(d.snapshot().title, "t");
@@ -528,8 +534,8 @@ mod tests {
         assert_eq!(d.apply(DeskMsg::Windows(vec![w.clone()], Some(7))), Changed { dock: true, ..Changed::default() });
         assert_eq!(d.apply(DeskMsg::Windows(vec![w], Some(7))), Changed::default());
         let look = AppLook { app_id: "Kitty".into(), name: "kitty".into(), icon: None };
-        assert!(d.apply(DeskMsg::DockIcons(vec![look.clone()])).dock);
-        assert!(!d.apply(DeskMsg::DockIcons(vec![look.clone()])).dock);
+        assert!(d.apply(DeskMsg::DockIcons(64, vec![look.clone()])).dock);
+        assert!(!d.apply(DeskMsg::DockIcons(64, vec![look.clone()])).dock);
         assert_eq!(d.looks.get("kitty"), Some(&look), "keyed by the app id in lower case");
     }
 

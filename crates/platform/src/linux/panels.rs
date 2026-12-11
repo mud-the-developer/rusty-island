@@ -32,7 +32,10 @@ use smithay_client_toolkit::{
         xdg::popup::Popup,
     },
 };
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 
@@ -82,12 +85,16 @@ impl Menu {
     }
 }
 
-/// A right click asked tray item `key` for its menu; the popup opens when the items come, grabbed with `serial`
+/// How long a menu ask waits for its items: a later reply opens no popup (the user has moved on).
+const MENU_WAIT: Duration = Duration::from_millis(1500);
+
+/// A right click asked tray item `key` for its menu `at`; the popup opens when the items come, grabbed with `serial`
 /// under `anchor` (the icon on the bar, logical px).
 pub(super) struct MenuAsk {
     key: TrayKey,
     serial: u32,
     anchor: (i32, i32, i32, i32),
+    at: Instant,
 }
 
 /// The dock's geometry for `n` items: a 1 × 1 transparent surface with no zone and no input when there are none
@@ -203,7 +210,7 @@ impl App {
         let Some(r) = bar.drawn.rect_of(&BarHit::Tray(key.clone())) else { return };
         let anchor = bar.s.map.region(r);
         self.ctl.tray_menu(&key, anchor.0, anchor.1 + anchor.3);
-        self.menu_ask = Some(MenuAsk { key, serial, anchor });
+        self.menu_ask = Some(MenuAsk { key, serial, anchor, at: Instant::now() });
     }
 
     /// The dock's layer surface on `output`, sized for the items it has now.
@@ -236,6 +243,11 @@ impl App {
         d.hover = d.hover.filter(|&i| i < d.items.len());
         self.ask_looks();
         self.draw_dock();
+    }
+
+    /// Whether dock looks resolved at `px` are for the dock as it is now (an older scale's are not).
+    pub(super) fn dock_wants(&self, px: u32) -> bool {
+        self.dock.as_ref().is_some_and(|d| d.asked_px == px)
     }
 
     /// Asks for the names and icons of the dock's apps not asked for yet at the dock's icon size, `ceil(icon_px ×
@@ -335,9 +347,10 @@ impl App {
     }
 
     /// The menu tray item `key` was asked for came: open it as a popup of the bar under the icon, when the right
-    /// click that asked is still the last click. Otherwise (or with nothing to show) the item hears it closed.
+    /// click that asked is still the last click and at most [`MENU_WAIT`] old. Otherwise (or with nothing to show) the
+    /// item hears it closed.
     pub(super) fn open_menu(&mut self, key: TrayKey, items: Vec<MenuItem>) {
-        let ask = self.menu_ask.take_if(|a| a.key == key);
+        let ask = self.menu_ask.take_if(|a| a.key == key).filter(|a| a.at.elapsed() < MENU_WAIT);
         let seat = self.pointer.as_ref().map(|p| p.seat.clone());
         let (Some(ask), Some(xdg), Some(seat), Some(bar)) = (ask, self.xdg.as_ref(), seat, self.bar.as_ref()) else {
             self.ctl.tray_menu_closed(&key);
