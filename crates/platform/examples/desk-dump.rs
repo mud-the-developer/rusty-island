@@ -1,13 +1,14 @@
-//! Runs the Linux readers without a surface and prints what the island would show, one line per change:
-//! `cargo run -p island-platform --example desk-dump -- [output]` in a niri session (stop the island first: this owns
-//! the notification name). It plays the main thread's part: expiry deadlines, transient notes leaving after their
-//! banner, and `dismiss` / `clear`. Commands on stdin: `open <id>`, `close <id>`, `play`, `prev`, `next`,
-//! `up`, `down`, `demo`. `desk-dump dismiss` / `desk-dump clear` instead ask the running one, as the CLI does.
+//! Runs the Linux readers without a surface and prints what the island and the bar would show and the dock's windows,
+//! one line per change: `cargo run -p island-platform --example desk-dump -- [output]` in a niri session (stop the
+//! island first: this owns the notification name and the tray watcher). It plays the main thread's part: expiry
+//! deadlines, transient notes leaving after their banner, and `dismiss` / `clear`. Commands on stdin: `open <id>`,
+//! `close <id>`, `play`, `prev`, `next`, `up`, `down`, `demo`, `mute`, `vol+`, `vol-`, `ime`. `desk-dump dismiss` /
+//! `desk-dump clear` instead ask the running one, as the CLI does.
 
 #[cfg(target_os = "linux")]
 fn main() {
     use island_platform::linux::{
-        desk::{Control, Desk, DeskCtl, DeskMsg, MediaOp, Reason, StartError},
+        desk::{Control, Desk, DeskCtl, DeskMsg, MediaOp, Reason, StartError, VolumeOp},
         mpris, niri, notify,
     };
     use std::time::{Duration, Instant};
@@ -77,6 +78,10 @@ fn main() {
                     demo += 1;
                     ctl.demo(demo);
                 }
+                "mute" => ctl.volume(VolumeOp::ToggleMute),
+                "vol+" => ctl.volume(VolumeOp::Up),
+                "vol-" => ctl.volume(VolumeOp::Down),
+                "ime" => ctl.ime_toggle(),
                 _ => println!("? {l}"),
             }
         }
@@ -97,8 +102,22 @@ fn main() {
                     ctl.dismiss(*id, Reason::Dismissed);
                 }
             }
+            DeskMsg::TrayMenu(key, items) => println!("[{t}] tray menu of {key:?}: {items:?}"),
             part => {
-                if !desk.apply(part).island {
+                let c = desk.apply(part);
+                if c.bar {
+                    let b = desk.bar();
+                    let tray: Vec<&str> = b.tray.iter().map(|i| i.title.as_str()).collect();
+                    println!(
+                        "[{t}] bar clock={:?} battery={:?} net={:?} volume={:?} ime={:?} ue={:?} tray={tray:?}",
+                        b.clock, b.battery, b.net, b.volume, b.ime, b.ue
+                    );
+                }
+                if c.dock {
+                    let w: Vec<String> = desk.windows.iter().map(|w| format!("{}:{}@{:?} {:?}", w.id, w.app_id, w.workspace_id, w.focus_ts)).collect();
+                    println!("[{t}] windows {w:?} focused={:?}", desk.focused_window);
+                }
+                if !c.island {
                     continue;
                 }
                 let s = desk.snapshot();

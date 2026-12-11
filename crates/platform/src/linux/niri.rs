@@ -1,7 +1,9 @@
 //! niri's IPC (`$NIRI_SOCKET`, one JSON request per line): the event stream the island follows, folded into
-//! [`super::desk::NiriState`], and the actions it sends (workspace switches, focusing a window).
+//! [`super::desk::NiriState`] and the dock's window list, and the actions it sends (workspace switches, focusing a
+//! window, spawning a command).
 
 use super::desk::{DeskMsg, NiriState, NiriWorkspace, WorkspaceAction};
+use island_core::dock::NiriWindow;
 use serde_json::{Value, json};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
@@ -16,7 +18,8 @@ pub fn version() -> Result<String, String> {
     v.get("Version").and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("unexpected reply {v}"))
 }
 
-/// Starts the `niri` thread: follows the event stream and sends [`DeskMsg::Niri`] when what the island shows changes.
+/// Starts the `niri` thread: follows the event stream and sends [`DeskMsg::Niri`] when what the island shows changes,
+/// and [`DeskMsg::Windows`] when the window set, a window's workspace or the focus changes (not on a title change).
 /// Reconnects with backoff when niri goes away. Nothing to do outside niri (`$NIRI_SOCKET` unset).
 pub(super) fn spawn(tx: Sender<DeskMsg>) {
     let Some(path) = std::env::var_os("NIRI_SOCKET") else {
@@ -24,7 +27,7 @@ pub(super) fn spawn(tx: Sender<DeskMsg>) {
         return;
     };
     let run = move || {
-        let mut last = None;
+        let mut last = Last::default();
         let mut wait = Duration::from_secs(1);
         loop {
             match follow(&path, &tx, &mut last) {
@@ -48,8 +51,15 @@ enum Follow {
     Gone,
 }
 
+/// What was sent last, kept across reconnections.
+#[derive(Default)]
+struct Last {
+    state: Option<NiriState>,
+    windows: Option<(Vec<NiriWindow>, Option<u64>)>,
+}
+
 /// One event-stream connection, until it ends.
-fn follow(path: &std::ffi::OsStr, tx: &Sender<DeskMsg>, last: &mut Option<NiriState>) -> Result<Follow, String> {
+fn follow(path: &std::ffi::OsStr, tx: &Sender<DeskMsg>, last: &mut Last) -> Result<Follow, String> {
     let mut s = UnixStream::connect(path).map_err(|e| e.to_string())?;
     s.write_all(b"\"EventStream\"\n").map_err(|e| e.to_string())?;
     let mut r = BufReader::new(s);
@@ -74,11 +84,18 @@ fn follow(path: &std::ffi::OsStr, tx: &Sender<DeskMsg>, last: &mut Option<NiriSt
         }
         dirty = false;
         let state = fold.state(super::desktop::name);
-        if last.as_ref() != Some(&state) {
+        if last.state.as_ref() != Some(&state) {
             if tx.send(DeskMsg::Niri(state.clone())).is_err() {
                 return Ok(Follow::Gone);
             }
-            *last = Some(state);
+            last.state = Some(state);
+        }
+        let windows = (fold.windows(), fold.focused);
+        if last.windows.as_ref() != Some(&windows) {
+            if tx.send(DeskMsg::Windows(windows.0.clone(), windows.1)).is_err() {
+                return Ok(Follow::Gone);
+            }
+            last.windows = Some(windows);
         }
     }
 }
@@ -88,9 +105,12 @@ struct Window {
     id: u64,
     app_id: String,
     title: String,
+    workspace_id: Option<u64>,
+    focus_ts: Option<Duration>,
 }
 
-/// niri's state folded from its events: the workspaces, the windows (id, app id, title) and the focused one.
+/// niri's state folded from its events: the workspaces, the windows (id, app id, title, workspace, focus time) and
+/// the focused one.
 #[derive(Debug, Default)]
 struct Fold {
     workspaces: Vec<NiriWorkspace>,
@@ -142,6 +162,10 @@ impl Fold {
                 }
             }
             "WindowFocusChanged" => self.focused = body["id"].as_u64(),
+            "WindowFocusTimestampChanged" => {
+                let Some(w) = body["id"].as_u64().and_then(|id| self.windows.iter_mut().find(|w| w.id == id)) else { return false };
+                w.focus_ts = timestamp(&body["focus_timestamp"]);
+            }
             _ => return false,
         }
         true
@@ -156,6 +180,11 @@ impl Fold {
             title: w.map(|w| w.title.clone()).unwrap_or_default(),
             app_id: w.map(|w| w.app_id.clone()).unwrap_or_default(),
         }
+    }
+
+    /// The windows for the dock (no titles), in niri's order.
+    fn windows(&self) -> Vec<NiriWindow> {
+        self.windows.iter().map(|w| NiriWindow { id: w.id, app_id: w.app_id.clone(), workspace_id: w.workspace_id, focus_ts: w.focus_ts }).collect()
     }
 }
 
@@ -172,7 +201,19 @@ fn workspace(v: &Value) -> Option<NiriWorkspace> {
 
 fn window(v: &Value) -> Option<Window> {
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    Some(Window { id: v["id"].as_u64()?, app_id: s("app_id"), title: s("title") })
+    Some(Window {
+        id: v["id"].as_u64()?,
+        app_id: s("app_id"),
+        title: s("title"),
+        workspace_id: v["workspace_id"].as_u64(),
+        focus_ts: timestamp(&v["focus_timestamp"]),
+    })
+}
+
+/// niri's `{"secs": …, "nanos": …}` (None: null, never focused).
+fn timestamp(v: &Value) -> Option<Duration> {
+    let nanos = u32::try_from(v["nanos"].as_u64().unwrap_or(0)).ok()?;
+    Some(Duration::new(v["secs"].as_u64()?, nanos))
 }
 
 /// Sends one request on a fresh connection and returns the `Ok` part of the reply.
@@ -301,7 +342,7 @@ mod tests {
     fn the_captured_stream_folds_into_workspaces_and_the_focused_window() {
         let s = states();
         let followed: Vec<bool> = s.iter().map(|(f, _)| *f).collect();
-        assert_eq!(followed, [true, true, false, false, false, false, true, true, true, true, true, true, false, false, true, true]);
+        assert_eq!(followed, [true, true, false, false, false, false, true, true, true, true, true, true, true, false, true, true]);
         let first = &s[0].1;
         assert_eq!(first.workspaces, vec![NiriWorkspace { id: 1, idx: 1, name: None, output: Some("eDP-1".into()), is_active: true, is_focused: true }]);
         assert_eq!((first.app.as_str(), first.title.as_str()), ("", ""));
@@ -313,6 +354,39 @@ mod tests {
         assert_eq!(s[11].1.title, "ri-b-test");
         assert_eq!(s[14].1.app, "", "closed");
         assert_eq!(s[15].1, s[14].1);
+    }
+
+    #[test]
+    fn the_captured_stream_folds_into_the_docks_windows_with_their_focus_times() {
+        let mut f = Fold::default();
+        let windows: Vec<(Vec<NiriWindow>, Option<u64>)> = CAPTURED
+            .lines()
+            .map(|l| {
+                f.event(&serde_json::from_str(l).unwrap());
+                (f.windows(), f.focused)
+            })
+            .collect();
+        let kitty = |secs, nanos| NiriWindow { id: 2, app_id: "kitty".into(), workspace_id: Some(1), focus_ts: Some(Duration::new(secs, nanos)) };
+        assert_eq!(windows[6], (vec![], None));
+        assert_eq!(windows[7], (vec![kitty(34228, 260_415_944)], Some(2)), "opened, focused");
+        assert_eq!(windows[9], (vec![kitty(34228, 260_415_944)], None), "an empty workspace");
+        assert_eq!(windows[11], (vec![kitty(34228, 260_415_944)], Some(2)), "focused again, the time not yet");
+        assert_eq!(windows[12], (vec![kitty(34230, 108_412_799)], Some(2)), "WindowFocusTimestampChanged");
+        assert_eq!(windows[13], windows[12], "WorkspaceActiveWindowChanged is not followed");
+        assert_eq!(windows[14], (vec![], None), "closed");
+        assert!(!f.event(&json!({"WindowFocusTimestampChanged": {"id": 99, "focus_timestamp": {"secs": 1, "nanos": 0}}})), "unknown window");
+    }
+
+    #[test]
+    fn a_title_change_leaves_the_docks_windows_alone() {
+        let mut f = Fold::default();
+        f.event(&json!({"WindowsChanged": {"windows": [{"id": 3, "title": "a", "app_id": "kitty", "workspace_id": 1, "is_focused": true, "focus_timestamp": null}]}}));
+        let before = f.windows();
+        assert_eq!(before, vec![NiriWindow { id: 3, app_id: "kitty".into(), workspace_id: Some(1), focus_ts: None }]);
+        f.event(&json!({"WindowOpenedOrChanged": {"window": {"id": 3, "title": "b", "app_id": "kitty", "workspace_id": 1, "is_focused": true, "focus_timestamp": null}}}));
+        assert_eq!(f.windows(), before);
+        f.event(&json!({"WindowOpenedOrChanged": {"window": {"id": 3, "title": "b", "app_id": "kitty", "workspace_id": 2, "is_focused": true, "focus_timestamp": null}}}));
+        assert_eq!(f.windows()[0].workspace_id, Some(2), "moved to another workspace");
     }
 
     #[test]
