@@ -11,12 +11,12 @@ use island_core::{
 use tiny_skia::{FillRule, FilterQuality, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, PixmapRef, SpreadMode, Stroke, Transform};
 
 const BG: Rgba = Rgba(0, 0, 0, 250);
-const EDGE: Rgba = Rgba(255, 255, 255, 26);
-const TEXT: Rgba = Rgba(255, 255, 255, 255);
+pub(crate) const EDGE: Rgba = Rgba(255, 255, 255, 26);
+pub(crate) const TEXT: Rgba = Rgba(255, 255, 255, 255);
 const DIM: Rgba = Rgba(255, 255, 255, 150);
-const FAINT: Rgba = Rgba(255, 255, 255, 60);
-const GREEN: Rgba = Rgba(48, 209, 88, 255);
-const ORANGE: Rgba = Rgba(255, 159, 10, 255);
+pub(crate) const FAINT: Rgba = Rgba(255, 255, 255, 60);
+pub(crate) const GREEN: Rgba = Rgba(48, 209, 88, 255);
+pub(crate) const ORANGE: Rgba = Rgba(255, 159, 10, 255);
 const BLUE: Rgba = Rgba(10, 132, 255, 255);
 
 /// What the status dot and the chip say.
