@@ -110,7 +110,7 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
     let ctl = match DeskCtl::start(tx) {
         Ok(ctl) => ctl,
         Err(StartError::NameTaken { owner }) => {
-            eprintln!("rusty-island: {owner} owns org.freedesktop.Notifications; stop that notification server (mako?) first");
+            eprintln!("rusty-island: the bus name is taken ({owner}); stop the other notification server (mako?) or island first");
             return Ok(3);
         }
         Err(StartError::Bus(e)) => return Err(format!("the session bus: {e}")),

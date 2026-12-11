@@ -613,7 +613,7 @@ fn check_bus(d: &mut Doctor) {
         (Ok(Some(owner)), Ok(Some(pid))) => {
             let name = comm(pid);
             let level = if name == "rusty-island" { Level::Ok } else { Level::Warn };
-            d.say(level, NAME, format!("{owner}, {name}"));
+            d.say(level, NAME, owner);
         }
         (Ok(None), _) | (_, Ok(None)) => d.say(Level::Warn, NAME, "nobody: the next notification starts the activation file's server"),
         (Err(e), _) | (_, Err(e)) => d.say(Level::Fail, NAME, e),
