@@ -206,9 +206,12 @@ pub fn search(query: &str, src: &Sources, history: &History, lang: Lang) -> Vec<
         (Kind::Emoji, if q.is_empty() { Vec::new() } else { section(providers::emoji(q, lang, history), 8) }),
     ];
     if !q.is_empty() {
-        // the best section first; a stable sort keeps the fixed order between equals
+        // the best section first; a stable sort keeps the fixed order between equals. Emoji stay last: their many
+        // short names match a couple of letters better than any app does ("th" → Thread before Thunar), and `:`
+        // searches them alone
         let best = |s: &[Scored]| s.first().map_or(0, |e| e.0);
-        sections.sort_by_key(|(_, s)| std::cmp::Reverse(best(s)));
+        let others = sections.len() - 1;
+        sections[..others].sort_by_key(|(_, s)| std::cmp::Reverse(best(s)));
     } else {
         // apps, clipboard, commands
         sections.swap(1, 3);
@@ -266,6 +269,14 @@ mod tests {
             let at: Vec<usize> = kinds.iter().enumerate().filter(|p| *p.1 == k).map(|p| p.0).collect();
             assert!(at.windows(2).all(|w| w[1] == w[0] + 1), "{k:?}'s rows stay together: {kinds:?}");
         }
+    }
+
+    #[test]
+    fn emoji_never_push_apps_down() {
+        // on the X13s "th" listed Thread, Thumbs up… before Thunar
+        let r = search("th", &sources(), &History::default(), Lang::Ko);
+        assert_eq!((r[0].kind, r[0].title.as_str()), (Kind::App, "Thunar File Manager"));
+        assert_eq!(r.last().map(|e| e.kind), Some(Kind::Emoji));
     }
 
     #[test]
