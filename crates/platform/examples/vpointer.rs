@@ -3,7 +3,8 @@
 //!
 //! `cargo run -p island-platform --example vpointer -- move <x> <y> <width> <height>` puts the pointer at (x, y) of
 //! a `width` × `height` area spread over the first output (its logical size: logical px); `click [left|right]`
-//! presses and releases a button where the pointer is; `wheel <up|down> [steps]` turns a wheel.
+//! presses and releases a button where the pointer is; `wheel <up|down> [steps]` turns a wheel; `drag <x1> <y1> <x2>
+//! <y2> <width> <height>` presses at (x1, y1), moves to (x2, y2) and releases there.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -95,7 +96,29 @@ mod wayland {
                     p.frame();
                 }
             }
-            _ => return Err("move <x> <y> <width> <height> | click [left|right] | wheel <up|down> [steps]".into()),
+            Some("drag") => {
+                // drag <x1> <y1> <x2> <y2> <width> <height>: press at the start, move there in 20 steps (16 ms apart,
+                // so the client sees a real motion), release at the end
+                let usage = "drag <x1> <y1> <x2> <y2> <width> <height>";
+                let [x1, y1, x2, y2, w, h] = [1, 2, 3, 4, 5, 6].map(|i| num::<u32>(args.get(i), usage));
+                let (x1, y1, x2, y2, w, h) = (x1?, y1?, x2?, y2?, w?, h?);
+                let at = |i: u32, a: u32, b: u32| (i64::from(a) + (i64::from(b) - i64::from(a)) * i64::from(i) / 20) as u32;
+                p.motion_absolute(time, x1, y1, w, h);
+                p.frame();
+                p.button(time, BTN_LEFT, ButtonState::Pressed);
+                p.frame();
+                for i in 1..=20 {
+                    queue.roundtrip(&mut State).map_err(|e| e.to_string())?;
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    p.motion_absolute(time + i * 16, at(i, x1, x2), at(i, y1, y2), w, h);
+                    p.frame();
+                }
+                queue.roundtrip(&mut State).map_err(|e| e.to_string())?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                p.button(time + 500, BTN_LEFT, ButtonState::Released);
+                p.frame();
+            }
+            _ => return Err("move <x> <y> <width> <height> | click [left|right] | wheel <up|down> [steps] | drag <x1> <y1> <x2> <y2> <width> <height>".into()),
         }
         p.destroy();
         queue.roundtrip(&mut State).map_err(|e| e.to_string())?;
