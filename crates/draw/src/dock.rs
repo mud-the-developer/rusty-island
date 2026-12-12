@@ -4,7 +4,7 @@
 //! a dragged icon lifts off the plate while the others make room. The surface is wider and taller than the plate at
 //! rest to leave room for the magnified icons and the tooltip; that room is transparent and outside the input region
 //! unless the icons fill it.
-//! A fixed button after the app cells opens the drawer; it participates in the layout, not reordering.
+//! A fixed button before the app cells opens the drawer; it participates in the layout, not reordering.
 
 use crate::{
     Fonts, Rect, Rgba, Weight, inside,
@@ -175,17 +175,16 @@ pub fn dock_icon(n_items: usize, icon_px: f32, scale: f32, i: usize) -> Rect {
     let s = scale.max(0.1);
     let (icon, pad, gap) = metrics(icon_px, s);
     let (x, y, _, _) = dock_size(n_items, icon_px, s).plate;
-    (x + pad + i as f32 * (icon + gap), y + pad, icon, icon)
+    (x + pad + (i + 1) as f32 * (icon + gap) + separator(n_items, s), y + pad, icon, icon)
 }
 
-/// The nearest app slot at rest (physical px). The drawer button is never a drop target.
+/// The nearest app slot at rest (physical px). The drawer and everything left of the first app map to slot 0.
 #[must_use]
 pub fn dock_slot(n_items: usize, icon_px: f32, scale: f32, x: f32) -> Option<usize> {
     let last = n_items.checked_sub(1)?;
-    let s = scale.max(0.1);
-    let (icon, pad, gap) = metrics(icon_px, s);
-    let c0 = dock_size(n_items, icon_px, s).plate.0 + pad + icon / 2.0;
-    let slot = ((x - c0) / (icon + gap)).round();
+    let (left, _, icon, _) = dock_icon(n_items, icon_px, scale, 0);
+    let pitch = icon + px(GAP, scale.max(0.1));
+    let slot = ((x - (left + icon / 2.0)) / pitch).round();
     Some(slot.clamp(0.0, last as f32) as usize)
 }
 
@@ -196,7 +195,7 @@ struct Cell {
     k: f32,
 }
 
-/// Icon centres and the plate's ends for `layout`. There is a fixed spacer before the final (drawer) cell.
+/// Icon centres and the plate's ends for `layout`. There is a fixed spacer after the first (drawer) cell.
 /// Under magnification the cells gain width out from the pointer, without moving it within the cell it is on.
 fn cells(n_apps: usize, size: &DockSize, layout: &DockLayout) -> (Vec<Cell>, f32, f32) {
     let s = layout.scale.max(0.1);
@@ -206,29 +205,31 @@ fn cells(n_apps: usize, size: &DockSize, layout: &DockLayout) -> (Vec<Cell>, f32
     let spacer = separator(n_apps, s);
     let (x, _, w, _) = size.plate;
     let c0 = x + pad + icon / 2.0;
-    let shift = |i: usize| if i < n_apps { layout.shift.get(i).copied().unwrap_or(0.0) * pitch } else { 0.0 };
-    let centres = (0..n).map(|i| c0 + i as f32 * pitch + if i == n_apps { spacer } else { 0.0 });
+    let shift = |i: usize| {
+        if i == 0 { 0.0 } else { layout.shift.get(i - 1).copied().unwrap_or(0.0) * pitch }
+    };
+    let centres = (0..n).map(|i| c0 + i as f32 * pitch + if i == 0 { 0.0 } else { spacer });
     let a = layout.magnify.clamp(0.0, 1.0);
     let cursor = layout.cursor.filter(|c| c.is_finite() && a > 0.0);
     let Some(cursor) = cursor else {
         return (centres.enumerate().map(|(i, cx)| Cell { cx: cx + shift(i), k: 1.0 }).collect(), x, x + w);
     };
     let lo = c0 - pitch / 2.0;
-    let seam = lo + n_apps as f32 * pitch;
+    let apps_start = lo + pitch + spacer;
     let cur = cursor.clamp(lo, lo + n as f32 * pitch + spacer);
     let centres: Vec<f32> = centres.collect();
     let k: Vec<f32> = magnify(&centres, Some(cur), pitch).into_iter().map(|m| 1.0 + a * (m - 1.0)).collect();
-    let at = if cur < seam { ((cur - lo) / pitch) as usize } else { n_apps };
+    let at = if n_apps == 0 || cur < apps_start { 0 } else { (1 + ((cur - apps_start) / pitch) as usize).min(n_apps) };
     let cell_start = centres[at] - pitch / 2.0;
-    let within = (cur - cell_start) / pitch;
+    let anchor = cur.clamp(cell_start, cell_start + pitch);
     // the left edges of the cells, out from the one under the cursor
     let mut left = vec![0.0; n];
-    left[at] = if cur < cell_start { cell_start } else { cur - within * pitch * k[at] };
+    left[at] = anchor - (anchor - cell_start) * k[at];
     for i in at + 1..n {
-        left[i] = left[i - 1] + pitch * k[i - 1] + if i == n_apps { spacer } else { 0.0 };
+        left[i] = left[i - 1] + pitch * k[i - 1] + if i == 1 { spacer } else { 0.0 };
     }
     for i in (0..at).rev() {
-        left[i] = left[i + 1] - pitch * k[i] - if i + 1 == n_apps { spacer } else { 0.0 };
+        left[i] = left[i + 1] - pitch * k[i] - if i == 0 { spacer } else { 0.0 };
     }
     let edge = pad - gap / 2.0;
     let (x0, x1) = (left[0] - edge, left[n - 1] + pitch * k[n - 1] + edge);
@@ -257,14 +258,40 @@ pub fn draw_dock(pm: &mut Pixmap, fonts: &mut Fonts, items: &[DockItem], layout:
     let base = y + pad + icon;
     let dragged = layout.drag.map(|d| d.from);
     let mut drawn = DockDrawn { hits: Vec::with_capacity(cells.len()), input: size.plate };
-    let mut top = y;
-    for (i, (item, c)) in items.iter().zip(&cells).enumerate() {
+    let (drawer, apps) = cells.split_first().unwrap();
+    let side = icon * drawer.k;
+    let iy = base - side;
+    let drawer_right = drawer.cx + pitch * drawer.k / 2.0;
+    let x = if apps.is_empty() { x1 } else { drawer_right.floor() };
+    drawn.hits.push(((x0, iy.min(y), x - x0, y + h - iy.min(y)), DockHit::Drawer));
+    let mut top = y.min(iy);
+    if !apps.is_empty()
+        && let Some(p) = rrect(drawer_right + (separator(items.len(), s) - sw) / 2.0, y + pad, sw, icon, sw / 2.0)
+    {
+        fill(pm, &p, EDGE);
+    }
+    let hot = layout.hover == Some(DockHit::Drawer);
+    if layout.drawer_open || hot {
+        let r = px(4.0, s) * drawer.k;
+        if let Some(p) = rrect(drawer.cx - side / 2.0 - r, iy - r, side + 2.0 * r, side + 2.0 * r, px(12.0, s) * drawer.k) {
+            fill(pm, &p, if layout.drawer_open { FOCUS } else { HOVER });
+        }
+    }
+    for row in -1..=1 {
+        for col in -1..=1 {
+            if let Some(p) = PathBuilder::from_circle(drawer.cx + col as f32 * side * 0.2, iy + side * (0.5 + row as f32 * 0.2), side * 0.052) {
+                fill(pm, &p, TEXT);
+            }
+        }
+    }
+    for (i, (item, c)) in items.iter().zip(apps).enumerate() {
         let side = icon * c.k;
         let (ix, iy) = (c.cx - side / 2.0, base - side);
         top = top.min(iy);
         let half = pitch * c.k / 2.0;
-        let cx0 = if i == 0 { x0 } else { (c.cx - half).floor() };
-        let cx1 = (c.cx + half).floor();
+        let cx0 = (c.cx - half).floor();
+        let edge = if i + 1 == items.len() { pad - gap / 2.0 } else { 0.0 };
+        let cx1 = (c.cx + half + edge).floor();
         drawn.hits.push(((cx0, iy.min(y), cx1 - cx0, y + h - iy.min(y)), DockHit::App(i)));
         if dragged == Some(i) {
             continue;
@@ -287,34 +314,8 @@ pub fn draw_dock(pm: &mut Pixmap, fonts: &mut Fonts, items: &[DockItem], layout:
             }
         }
     }
-    let drawer = cells[items.len()];
-    let side = icon * drawer.k;
-    let iy = base - side;
-    let drawer_left = drawer.cx - pitch * drawer.k / 2.0;
-    let x = if items.is_empty() { x0 } else { drawer_left.floor() };
-    drawn.hits.push(((x, iy.min(y), x1 - x, y + h - iy.min(y)), DockHit::Drawer));
-    top = top.min(iy);
-    if !items.is_empty()
-        && let Some(p) = rrect(drawer_left - (separator(items.len(), s) + sw) / 2.0, y + pad, sw, icon, sw / 2.0)
-    {
-        fill(pm, &p, EDGE);
-    }
-    let hot = layout.hover == Some(DockHit::Drawer);
-    if layout.drawer_open || hot {
-        let r = px(4.0, s) * drawer.k;
-        if let Some(p) = rrect(drawer.cx - side / 2.0 - r, iy - r, side + 2.0 * r, side + 2.0 * r, px(12.0, s) * drawer.k) {
-            fill(pm, &p, if layout.drawer_open { FOCUS } else { HOVER });
-        }
-    }
-    for row in -1..=1 {
-        for col in -1..=1 {
-            if let Some(p) = PathBuilder::from_circle(drawer.cx + col as f32 * side * 0.2, iy + side * (0.5 + row as f32 * 0.2), side * 0.052) {
-                fill(pm, &p, TEXT);
-            }
-        }
-    }
     drawn.input = (x0.floor(), top.floor(), x1.ceil() - x0.floor(), y + h - top.floor());
-    for (i, (item, c)) in items.iter().zip(&cells).enumerate() {
+    for (i, (item, c)) in items.iter().zip(apps).enumerate() {
         if item.badge > 0 && dragged != Some(i) {
             let side = icon * c.k;
             badge(pm, fonts, item.badge, c.cx + side / 2.0, base - side, side);
@@ -324,7 +325,7 @@ pub fn draw_dock(pm: &mut Pixmap, fonts: &mut Fonts, items: &[DockItem], layout:
         && let Some(item) = items.get(d.from)
     {
         let side = (icon * DRAG_GROW).round();
-        let c0 = size.plate.0 + pad + icon / 2.0;
+        let c0 = size.plate.0 + pad + pitch + separator(items.len(), s) + icon / 2.0;
         let cx = d.x.clamp(c0, c0 + items.len().saturating_sub(1) as f32 * pitch);
         let (gx, gy) = (cx - side / 2.0, base - side - px(DRAG_LIFT, s));
         lifted_shadow(pm, gx, gy, side, s);
@@ -333,7 +334,7 @@ pub fn draw_dock(pm: &mut Pixmap, fonts: &mut Fonts, items: &[DockItem], layout:
     if layout.drag.is_none() && layout.menu.is_none() {
         match layout.hover {
             Some(DockHit::Drawer) => tooltip(pm, fonts, i18n::t(layout.lang, i18n::Key::Apps), drawer.cx, iy - px(TIP_GAP, s), s),
-            Some(DockHit::App(i)) if let (Some(item), Some(c)) = (items.get(i), cells.get(i)) => {
+            Some(DockHit::App(i)) if let (Some(item), Some(c)) = (items.get(i), apps.get(i)) => {
                 tooltip(pm, fonts, &item.name, c.cx, base - icon * c.k - px(TIP_GAP, s), s);
             }
             _ => {}
@@ -468,8 +469,8 @@ mod tests {
         assert_eq!(dock_size(1, 40.0, 1.2).plate.3, 48.0 + 2.0 * 10.0, "40 × 1.2 is 48, not 49");
         let none = dock_size(0, 40.0, 1.0);
         assert!(none.plate.2 > 0.0 && none.zone > 0);
-        assert_eq!(dock_icon(4, 40.0, 1.25, 2), (90.0 + 10.0 + 120.0, 55.0 + 10.0, 50.0, 50.0));
-        let c = |i: f32| 90.0 + 10.0 + 25.0 + i * 60.0;
+        assert_eq!(dock_icon(4, 40.0, 1.25, 2), (90.0 + 10.0 + 180.0 + 10.0, 55.0 + 10.0, 50.0, 50.0));
+        let c = |i: f32| 90.0 + 10.0 + 25.0 + 70.0 + i * 60.0;
         assert_eq!((dock_slot(4, 40.0, 1.25, c(1.0) + 29.0), dock_slot(4, 40.0, 1.25, c(1.0) + 31.0)), (Some(1), Some(2)));
         assert_eq!((dock_slot(4, 40.0, 1.25, -500.0), dock_slot(4, 40.0, 1.25, 1e6)), (Some(0), Some(3)));
     }
@@ -487,24 +488,32 @@ mod tests {
         assert_eq!(d.hits[0].0.0, px);
         let last = d.hits[3].0;
         assert_eq!(last.0 + last.2, px + pw);
-        for pair in d.hits[..3].windows(2) {
-            assert_eq!(pair[0].0.0 + pair[0].0.2, pair[1].0.0, "cells meet");
+        for pair in d.hits[1..].windows(2) {
+            assert_eq!(pair[0].0.0 + pair[0].0.2, pair[1].0.0, "app cells meet");
         }
-        let icon = dock_icon(items.len(), 40.0, 1.25, 1);
-        assert_eq!(d.at(icon.0 + icon.2 / 2.0, py + ph / 2.0), Some(DockHit::App(1)));
-        let drawer = last.0 + last.2 / 2.0;
-        assert_eq!(d.at(drawer, py + ph / 2.0), Some(DockHit::Drawer));
-        assert_eq!(dock_slot(items.len(), 40.0, 1.25, drawer), Some(2));
-        assert_eq!(d.at(last.0 - 5.0, py + ph / 2.0), None, "separator is not a tile");
+        let mid_y = py + ph / 2.0;
+        let drawer = d.hits[0].0;
+        let drawer_cx = px + 10.0 + 25.0;
+        assert_eq!(d.at(drawer_cx, mid_y), Some(DockHit::Drawer));
+        assert_eq!(dock_slot(items.len(), 40.0, 1.25, drawer_cx), Some(0));
+        assert_eq!(dock_slot(items.len(), 40.0, 1.25, px - 1.0), Some(0));
+        assert_eq!(d.at(drawer.0 + drawer.2 + 5.0, mid_y), None, "separator is not a tile");
+        let icon_cx = |i| {
+            let icon = dock_icon(items.len(), 40.0, 1.25, i);
+            icon.0 + icon.2 / 2.0
+        };
+        for i in 0..items.len() {
+            assert!(d.hits[i + 1].0.0 > drawer.0 + drawer.2);
+            assert_eq!(d.at(icon_cx(i), mid_y), Some(DockHit::App(i)));
+        }
         assert_eq!(d.at(px + pw / 2.0, py - 5.0), None, "the room above is not a cell");
         // the running dot under kitty, none under firefox
         let dot_y = (py + ph - 5.0) as u32;
-        let icon_cx = |i: usize| (px + 10.0 + i as f32 * 60.0 + 25.0) as u32;
-        assert!(pm.pixel(icon_cx(0), dot_y).unwrap().alpha() > 230);
-        let under_firefox = pm.pixel(icon_cx(1), dot_y).unwrap();
+        assert!(pm.pixel(icon_cx(0) as u32, dot_y).unwrap().alpha() > 230);
+        let under_firefox = pm.pixel(icon_cx(1) as u32, dot_y).unwrap();
         assert!(under_firefox.alpha() < 230, "only the plate under a pinned app that is not running");
         // the hovered item's tooltip sits above the plate
-        assert!((0..py as u32).any(|y| pm.pixel(icon_cx(1), y).unwrap().alpha() == 255), "the tooltip plate");
+        assert!((0..py as u32).any(|y| pm.pixel(icon_cx(1) as u32, y).unwrap().alpha() == 255), "the tooltip plate");
     }
 
     #[test]
@@ -530,9 +539,9 @@ mod tests {
         let size = dock_size(1, 40.0, 1.25);
         let mut pm = Pixmap::new(size.w, size.h).unwrap();
         draw_dock(&mut pm, &mut Fonts::new(&[], &[]), &items, &DockLayout::rest(40.0, 1.25));
-        let (ix, iy) = ((size.plate.0 + 10.0) as u32, (size.plate.1 + 10.0) as u32);
+        let (ix, iy, _, _) = dock_icon(1, 40.0, 1.25, 0);
         // the sample's top-left pixel lands exactly on the icon's corner
-        assert_eq!(pm.pixel(ix, iy + 25).unwrap(), testkit::sample_icon_pixel(0, 25));
+        assert_eq!(pm.pixel(ix as u32, iy as u32 + 25).unwrap(), testkit::sample_icon_pixel(0, 25));
     }
 
     #[test]
@@ -543,31 +552,33 @@ mod tests {
         let mut fonts = Fonts::new(&[], &[]);
         let (px, py, pw, ph) = size.plate;
         let rest = draw_dock(&mut pm, &mut fonts, &items, &DockLayout::rest(40.0, 1.25));
-        let centre = |i: usize| px + 10.0 + 25.0 + i as f32 * 60.0;
-        let d = draw_dock(&mut pm, &mut fonts, &items, &hovered(centre(3), Some(3)));
-        let cell = |d: &DockDrawn, i: usize| d.hits[i].0;
+        let (ix, _, side, _) = dock_icon(items.len(), 40.0, 1.25, 3);
+        let centre = ix + side / 2.0;
+        let d = draw_dock(&mut pm, &mut fonts, &items, &hovered(centre, Some(3)));
+        let cell = |d: &DockDrawn, i: usize| d.hits[i + 1].0;
         // the hovered icon is 1.5× (75 px) tall, its bottom on the resting icons' baseline
         assert_eq!(cell(&d, 3).1, py + 10.0 + 50.0 - 75.0);
         assert!((cell(&d, 3).2 - 90.0).abs() <= 1.0, "its cell is 1.5 pitches wide: {:?}", cell(&d, 3));
         let mid = |r: Rect| r.0 + r.2 / 2.0;
-        assert!((mid(cell(&d, 3)) - centre(3)).abs() <= 1.0, "the cursor's icon stays under it");
+        assert!((mid(cell(&d, 3)) - centre).abs() <= 1.0, "the cursor's icon stays under it");
         assert!(mid(cell(&d, 4)) - mid(cell(&d, 3)) > 60.0 && mid(cell(&d, 3)) - mid(cell(&d, 2)) > 60.0, "neighbours move out");
         assert_eq!(cell(&d, 0).2, cell(&rest, 0).2, "three away: unchanged size");
         // the plate widens by 1.5 pitches, evenly at the middle, and stays in the surface
         assert!((d.input.2 - (pw + 90.0)).abs() <= 2.0, "{:?}", d.input);
         assert!((px - d.input.0 - 45.0).abs() <= 1.0);
+        assert!((d.input.0 + d.input.2 - (px + pw) - 45.0).abs() <= 1.0);
         assert_eq!(d.input.1 + d.input.3, py + ph, "down to the plate's bottom");
         assert_eq!(d.input.1, cell(&d, 3).1, "up to the tallest icon");
-        assert_eq!(d.at(centre(3), py + 1.0), Some(DockHit::App(3)));
-        assert_eq!(d.at(centre(3), py - 10.0), Some(DockHit::App(3)), "the magnified icon above the plate takes the pointer");
+        assert_eq!(d.at(centre, py + 1.0), Some(DockHit::App(3)));
+        assert_eq!(d.at(centre, py - 10.0), Some(DockHit::App(3)), "the magnified icon above the plate takes the pointer");
         // at the dock's end the plate widens on the other side only, inside the surface
         let end = draw_dock(&mut pm, &mut fonts, &items, &hovered(px + pw - 1.0, Some(6)));
         assert!((end.input.0 + end.input.2 - (px + pw)).abs() <= 1.0, "the right end stays");
         assert!(end.input.0 >= 0.0 && end.input.0 + end.input.2 <= size.w as f32);
         assert!(end.input.1 >= 0.0);
         // halfway in, everything is between rest and full
-        let half = draw_dock(&mut pm, &mut fonts, &items, &DockLayout { magnify: 0.5, ..hovered(centre(3), Some(3)) });
-        assert!(half.hits[3].0.1 < rest.hits[3].0.1.min(py) && half.hits[3].0.1 > cell(&d, 3).1);
+        let half = draw_dock(&mut pm, &mut fonts, &items, &DockLayout { magnify: 0.5, ..hovered(centre, Some(3)) });
+        assert!(cell(&half, 3).1 < cell(&rest, 3).1.min(py) && cell(&half, 3).1 > cell(&d, 3).1);
     }
 
     #[test]
@@ -577,7 +588,7 @@ mod tests {
         let size = dock_size(3, 40.0, 1.25);
         let mut pm = Pixmap::new(size.w, size.h).unwrap();
         let mut fonts = Fonts::new(&[], &[]);
-        draw_dock(&mut pm, &mut fonts, &items, &DockLayout::rest(40.0, 1.25));
+        let rest = draw_dock(&mut pm, &mut fonts, &items, &DockLayout::rest(40.0, 1.25));
         let icon = dock_icon(3, 40.0, 1.25, 1);
         let red = |pm: &Pixmap, x: f32, y: f32| {
             let p = pm.pixel(x as u32, y as u32).unwrap();
@@ -597,6 +608,17 @@ mod tests {
         let three = dock_icon(3, 40.0, 1.25, 2);
         let under = pm.pixel((three.0 + 25.0) as u32, (three.1 + three.3 - 2.0) as u32).unwrap();
         assert!(under.alpha() < 240, "the drop slot is open: only the plate there");
+
+        // Drag app1 to the drawer: app0 slides right, the drawer and separator stay put, and the ghost clamps to app0.
+        let shift = [1.0, 0.0, 0.0];
+        let drawer_x = size.plate.0 + 35.0;
+        let layout = DockLayout { shift: &shift, drag: Some(DockDrag { from: 1, x: drawer_x }), ..DockLayout::rest(40.0, 1.25) };
+        let left = draw_dock(&mut pm, &mut fonts, &items, &layout);
+        assert_eq!(left.hits[0], rest.hits[0]);
+        assert_eq!(left.hits[1], (rest.hits[2].0, DockHit::App(0)));
+        let first = dock_icon(3, 40.0, 1.25, 0);
+        assert!(pm.pixel((first.0 + 25.0) as u32, ghost_bottom as u32).unwrap().alpha() > 240, "the ghost clamps to the first app");
+        assert_eq!(pm.pixel(drawer_x as u32, size.plate.1 as u32 + 35).unwrap().alpha(), 255, "the drawer glyph remains visible");
     }
 
     fn preview_items() -> Vec<DockItem> {
