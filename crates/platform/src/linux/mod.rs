@@ -839,6 +839,10 @@ impl CompositorHandler for App {
             self.dock_frame(time);
             return;
         }
+        if self.drawer.find(&|s| s.is(surface)) {
+            self.drawer_frame();
+            return;
+        }
         let Some(l) = self.surface.as_mut().filter(|l| l.s.is(surface)) else { return };
         let dt = l.s.last_time.map_or(16.0, |t| time.wrapping_sub(t) as f32).min(50.0);
         l.s.last_time = Some(time);

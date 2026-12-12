@@ -24,6 +24,8 @@ pub(crate) const PAIRS: &[(Rgba, Rgba)] = &[(TEXT, PANEL), (TEXT, SEL), (TEXT, H
 
 pub struct DrawerView<'a> {
     pub state: &'a Drawer,
+    /// The catalogue has arrived, even if it contains no apps.
+    pub loaded: bool,
     pub grid: Grid,
     pub query: &'a str,
     pub preedit: &'a str,
@@ -52,6 +54,9 @@ impl DrawerPainter {
             stroke(pm, &p, EDGE, sw);
         }
         let caret = search_field(pm, fonts, field, s, v.query, v.preedit, i18n::t(v.lang, Key::SearchApps));
+        if !v.loaded {
+            return caret;
+        }
 
         let (x, y, w, h) = scaled(v.grid.viewport, s);
         if w == 0.0 || h == 0.0 {
@@ -149,7 +154,7 @@ mod tests {
             let mut pm = Pixmap::new((logical.0 as f32 * scale).round() as u32, (logical.1 as f32 * scale).round() as u32).unwrap();
             let mut paint = DrawerPainter::default();
             let mut fonts = Fonts::new(&[], &[]);
-            let frame = DrawerView { state: &state, grid, query: "", preedit: "", hover: None, scale, lang: Lang::Ko };
+            let frame = DrawerView { state: &state, loaded: true, grid, query: "", preedit: "", hover: None, scale, lang: Lang::Ko };
             let caret = paint.draw(&mut pm, &mut fonts, &frame, |_| None);
             assert_eq!(grid.columns, columns);
             let (x, y, w, _) = grid.tile(0, 0.0);
@@ -161,6 +166,25 @@ mod tests {
             paint.draw(&mut pm, &mut fonts, &DrawerView { state: &empty, ..frame }, |_| None);
             assert_eq!(pm.pixel(((x + w / 2.0) * scale) as u32, ((y + 30.0) * scale) as u32).unwrap().alpha(), SCRIM.3);
         }
+    }
+
+    #[test]
+    fn the_empty_label_only_appears_after_the_catalogue_arrives() {
+        let Some(mut fonts) = crate::testkit::system_fonts() else { return };
+        let state = Drawer::default();
+        let grid = Grid::new((320, 360));
+        let mut pm = Pixmap::new(320, 360).unwrap();
+        let mut painter = DrawerPainter::default();
+        let view = DrawerView { state: &state, loaded: false, grid, query: "", preedit: "", hover: None, scale: 1.0, lang: Lang::En };
+        let grid_has_ink = |pm: &Pixmap| {
+            let top = grid.viewport.1 as usize * pm.width() as usize;
+            pm.pixels()[top..].iter().any(|pixel| pixel.alpha() > SCRIM.3)
+        };
+        let caret = painter.draw(&mut pm, &mut fonts, &view, |_| None);
+        assert!(pm.pixel(caret.0 as u32, (caret.1 + caret.3 / 2.0) as u32).unwrap().alpha() > SCRIM.3, "the field is live while loading");
+        assert!(!grid_has_ink(&pm), "no empty message while loading");
+        painter.draw(&mut pm, &mut fonts, &DrawerView { loaded: true, ..view }, |_| None);
+        assert!(grid_has_ink(&pm), "a finished empty catalogue has a visible label");
     }
 
     #[test]

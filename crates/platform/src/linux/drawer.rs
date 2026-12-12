@@ -18,6 +18,7 @@ use island_core::{
 };
 use island_draw::{DrawerPainter, DrawerView, Pixmap, Rect};
 use smithay_client_toolkit::{
+    compositor::FrameCallbackData,
     seat::pointer::{AxisScroll, BTN_LEFT, PointerEvent, PointerEventKind},
     shell::{
         WaylandSurface,
@@ -115,11 +116,18 @@ struct Open {
     pm: Option<Pixmap>,
     painter: DrawerPainter,
     state: Catalogue,
+    loaded: bool,
     grid: Grid,
     history: History,
     query: String,
     preedit: String,
     pointer: Option<(f32, f32)>,
+    /// Clicks resolve against the displayed tiles, even if a scroll is waiting for the next frame.
+    drawn_scroll: f32,
+    /// Pointer events and icon batches share one compositor callback. Immediate paints satisfy queued redraws
+    /// without cancelling the outstanding callback.
+    dirty: bool,
+    waiting_for_frame: bool,
     caret: Rect,
     icons: IconCache,
     pool: SlotPool,
@@ -208,11 +216,15 @@ impl App {
             pm: None,
             painter: DrawerPainter::default(),
             state: Catalogue::default(),
+            loaded: false,
             grid: Grid::new((0, 0)),
             history: read_history(),
             query: String::new(),
             preedit: String::new(),
             pointer: None,
+            drawn_scroll: 0.0,
+            dirty: false,
+            waiting_for_frame: false,
             caret: Rect::default(),
             icons: IconCache::new(generation, scale120),
             pool,
@@ -263,6 +275,7 @@ impl App {
             DrawerMsg::Apps(generation, apps) => {
                 if let Some(o) = self.drawer.open.as_mut().filter(|_| generation == self.drawer.generation) {
                     o.state.set_apps(apps);
+                    o.loaded = true;
                     o.filter();
                     self.paint_drawer();
                 }
@@ -270,7 +283,7 @@ impl App {
             DrawerMsg::Icons(tag, icons) => {
                 self.drawer.reading_icons = false;
                 if self.drawer.open.as_mut().is_some_and(|o| o.icons.accept(tag, icons)) {
-                    self.paint_drawer();
+                    self.queue_drawer_frame();
                 } else {
                     self.ask_drawer_icons();
                 }
@@ -286,19 +299,20 @@ impl App {
                 let was = o.hover();
                 o.pointer = Some(point);
                 if o.hover() != was {
-                    self.paint_drawer();
+                    self.queue_drawer_frame();
                 }
             }
             PointerEventKind::Leave { .. } => self.drawer_unhover(),
-            PointerEventKind::Press { button, .. } => match o.hit(point) {
+            PointerEventKind::Press { button, .. } => match o.grid.hit(o.state.len(), o.drawn_scroll, point.0, point.1) {
                 Hit::Tile(i) if button == BTN_LEFT => self.launch_drawer_app(i),
                 Hit::Outside => self.close_drawer(),
                 _ => {} // The field already has focus; non-left buttons on a tile do nothing.
             },
             PointerEventKind::Axis { vertical, .. } => {
+                let was = o.hover();
                 o.pointer = Some(point);
-                if o.state.scroll_by(o.grid, axis_delta(vertical)) {
-                    self.paint_drawer();
+                if o.state.scroll_by(o.grid, axis_delta(vertical)) || o.hover() != was {
+                    self.queue_drawer_frame();
                 }
             }
             _ => {}
@@ -310,6 +324,27 @@ impl App {
             let hovered = o.hover().is_some();
             o.pointer = None;
             if hovered {
+                self.queue_drawer_frame();
+            }
+        }
+    }
+
+    /// Mark visual changes without drawing or attaching a buffer until the compositor signals the next frame.
+    fn queue_drawer_frame(&mut self) {
+        let Some(o) = self.drawer.open.as_mut().filter(|o| o.s.configured) else { return };
+        o.dirty = true;
+        if !o.waiting_for_frame {
+            o.waiting_for_frame = true;
+            let wl = o.layer.wl_surface();
+            wl.frame(&self.qh, FrameCallbackData(wl.clone()));
+            o.layer.commit();
+        }
+    }
+
+    pub(super) fn drawer_frame(&mut self) {
+        if let Some(o) = self.drawer.open.as_mut() {
+            o.waiting_for_frame = false;
+            if o.dirty {
                 self.paint_drawer();
             }
         }
@@ -399,9 +434,12 @@ impl App {
         let (w, h) = o.s.map.buffer;
         let hover = o.hover();
         let Some(pm) = pixmap(&mut o.pm, w, h) else { return };
-        let view = DrawerView { state: &o.state, grid: o.grid, query: &o.query, preedit: &o.preedit, hover, scale: scale_of(o.s.scale120), lang };
+        let view =
+            DrawerView { state: &o.state, loaded: o.loaded, grid: o.grid, query: &o.query, preedit: &o.preedit, hover, scale: scale_of(o.s.scale120), lang };
         o.caret = o.painter.draw(pm, self.island.fonts_mut(), &view, |index| o.icons.get(index));
         o.s.present(&mut o.pool, &self.qh, pm.data(), w as usize, false);
+        o.drawn_scroll = o.state.scroll();
+        o.dirty = false;
         self.drawer_caret();
         self.ask_drawer_icons();
     }
