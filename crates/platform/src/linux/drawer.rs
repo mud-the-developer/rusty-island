@@ -362,6 +362,10 @@ impl App {
                 _ => {} // The search field already has focus.
             },
             PointerEventKind::Axis { vertical, .. } => {
+                // The menu stays anchored to its tile, so the grid must not scroll under it.
+                if self.popup.as_ref().is_some_and(|m| m.on_drawer()) {
+                    return;
+                }
                 let was = o.hover();
                 o.pointer = Some(point);
                 if o.state.scroll_by(o.grid, axis_delta(vertical)) || o.hover() != was {
@@ -455,10 +459,15 @@ impl App {
     }
 
     pub(super) fn drawer_text(&mut self, commit: Option<&str>, preedit: &str) {
-        let Some(o) = self.drawer.open.as_mut() else { return };
+        let Some(o) = self.drawer.open.as_ref() else { return };
         if commit.is_none_or(str::is_empty) && o.preedit == preedit {
             return;
         }
+        if self.drawer_popup_surface().is_some() {
+            // Typing re-filters the grid and moves the tile the menu points at.
+            self.close_popup();
+        }
+        let Some(o) = self.drawer.open.as_mut() else { return };
         o.query.push_str(commit.unwrap_or(""));
         preedit.clone_into(&mut o.preedit);
         o.filter();

@@ -58,6 +58,10 @@ impl PopupMenu {
     pub fn is(&self, popup: &Popup) -> bool {
         self.popup == *popup
     }
+
+    pub fn on_drawer(&self) -> bool {
+        matches!(self.owner, Owner::Drawer(_))
+    }
 }
 
 /// How long a tray menu ask waits for its items: a later reply opens no popup (the user has moved on).
@@ -75,7 +79,7 @@ pub(super) struct MenuAsk {
 impl App {
     /// The only popup the drawer may share its keyboard focus with.
     pub(super) fn drawer_popup_surface(&self) -> Option<&WlSurface> {
-        self.popup.as_ref().filter(|m| matches!(m.owner, Owner::Drawer(_))).map(|m| m.popup.wl_surface())
+        self.popup.as_ref().filter(|m| m.on_drawer()).map(|m| m.popup.wl_surface())
     }
 
     /// The menu tray item `key` was asked for came: open it under the icon, when the click that asked is still the

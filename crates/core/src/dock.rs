@@ -54,14 +54,18 @@ impl DockItem {
     }
 }
 
+/// The window Waydroid opens for the Android keyboard or candidate bar while a text field has focus: not an app.
+pub const WAYDROID_IME: &str = "waydroid.InputMethod";
+
 /// The dock's items: `pins` in order, then running unpinned apps ordered by their smallest window id. App ids match
-/// exactly or without case (nothing else: no `StartupWMClass`). Windows without an app id are left out. `looks` is
-/// keyed by the app id in lower case; a missing look leaves the name as the app id and no icon.
+/// exactly or without case (nothing else: no `StartupWMClass`). Windows without an app id, and Waydroid's keyboard
+/// surface ([`WAYDROID_IME`]), are left out. `looks` is keyed by the app id in lower case; a missing look leaves the
+/// name as the app id and no icon.
 #[must_use]
 pub fn fold(pins: &[String], windows: &[NiriWindow], focused: Option<u64>, looks: &HashMap<String, AppLook>) -> Vec<DockItem> {
     // the running apps by lower-case app id, in first-seen order
     let mut groups: Vec<(String, Vec<&NiriWindow>)> = Vec::new();
-    for w in windows.iter().filter(|w| !w.app_id.is_empty()) {
+    for w in windows.iter().filter(|w| !w.app_id.is_empty() && !w.app_id.eq_ignore_ascii_case(WAYDROID_IME)) {
         let key = w.app_id.to_lowercase();
         match groups.iter_mut().find(|g| g.0 == key) {
             Some(g) => g.1.push(w),
@@ -351,6 +355,7 @@ mod tests {
             win(4, "Kitty", Some(1)),
             win(12, "kitty", Some(7)),
             win(3, "", Some(9)),
+            win(8, "waydroid.InputMethod", Some(4)),
             win(7, "foot", None),
             win(6, "mpv", Some(2)),
             win(2, "Foot", Some(3)),
@@ -372,7 +377,7 @@ mod tests {
         assert!(!foot.pinned && foot.running() && !foot.focused);
         assert_eq!(foot.windows, [2, 7], "never focused goes last");
         assert_eq!(foot.name, "Foot", "an empty Name= falls back to the app id");
-        assert!(items.iter().all(|i| !i.windows.contains(&3)), "no app id: left out");
+        assert!(items.iter().all(|i| !i.windows.contains(&3) && !i.windows.contains(&8)), "no app id or Waydroid's keyboard: left out");
     }
 
     #[test]
