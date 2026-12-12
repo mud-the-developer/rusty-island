@@ -14,8 +14,8 @@ use crate::{
 };
 use island_core::{
     activity::{self, Activity, Osd, Ring},
-    bar::Ime,
-    i18n::Lang,
+    bar::{CellTech, Ime},
+    i18n::{Key, Lang, t},
 };
 use tiny_skia::{GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap, Point, SpreadMode, Stroke, Transform};
 
@@ -47,6 +47,7 @@ pub(crate) fn draw(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, a: &Activ
         Activity::LowBattery { pct } => battery_row(pm, fonts, v, *pct, false, rect, k),
         Activity::Charging { pct } => battery_row(pm, fonts, v, *pct, true, rect, k),
         Activity::Ime(ime) => ime_flash(pm, fonts, v, *ime, rect, k),
+        Activity::Cell => cell(pm, fonts, v, rect, k),
         Activity::Ue { expanded: false } => ue_compact(pm, fonts, v, rect, k),
         Activity::Ue { expanded: true } => ue_expanded(pm, fonts, v, rect, k),
     }
@@ -405,6 +406,62 @@ fn ue_expanded(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, _h)
     }
 }
 
+/// The modem's compact header, then a row for radio measurements and one for the serving cell.
+fn cell(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, _): Rect, k: f32) {
+    let Some(c) = v.activities.cell() else { return };
+    let s = v.scale;
+    let (left, right) = (x + 16.0 * s, x + w - 16.0 * s);
+    let cy = y + 16.0 * s;
+    let px = 12.5 * s;
+    let end = fonts.draw(pm, c.tech.map_or("—", CellTech::label), left, baseline(cy, px), px, Weight::Bold, TEXT.with_alpha(k));
+    let small = 10.5 * s;
+    let registration = t(v.lang, Key::CellRegistration(c.state));
+    let reg_x = right - fonts.measure(registration, small, Weight::Regular);
+    fonts.draw(pm, registration, reg_x, baseline(cy, small), small, Weight::Regular, DIM.with_alpha(k));
+    let op_x = end + 6.0 * s;
+    let operator = if c.operator.is_empty() { "—" } else { &c.operator };
+    let room = reg_x - op_x - 8.0 * s;
+    if room >= fonts.measure("…", px, Weight::Regular) {
+        let cut;
+        let operator = if fonts.measure(operator, px, Weight::Regular) > room {
+            cut = fonts.fit(operator, px, Weight::Regular, room);
+            &cut
+        } else {
+            operator
+        };
+        fonts.draw(pm, operator, op_x, baseline(cy, px), px, Weight::Regular, TEXT.with_alpha(k));
+    }
+
+    let measure = |value: Option<f32>, unit, color| (value.map(signed), unit, value.map_or(DIM, color));
+    let id = |value: Option<u32>| (value.map(|n| n.to_string()), "", if value.is_some() { TEXT } else { DIM });
+    let rows = [
+        [
+            ("RSRP", measure(c.rsrp, "dBm", rsrp_color as fn(f32) -> Rgba)),
+            ("SINR", measure(c.sinr, "dB", sinr_color)),
+            ("RSRQ", measure(c.rsrq, "dB", |_| TEXT)),
+        ],
+        [("PCI", id(c.pci)), ("ARFCN", id(c.arfcn)), ("TAC", id(c.tac))],
+    ];
+    let gap = 5.0 * s;
+    let col = (right - left - 2.0 * gap) / 3.0;
+    for (row, cells) in rows.into_iter().enumerate() {
+        let ry = y + (34.0 + 46.0 * row as f32) * s;
+        for (i, (name, (value, unit, color))) in cells.into_iter().enumerate() {
+            let cx = left + (col + gap) * i as f32;
+            if let Some(p) = rrect(cx, ry, col, 40.0 * s, 9.0 * s) {
+                fill(pm, &p, Rgba(255, 255, 255, 14).with_alpha(k));
+            }
+            let tx = cx + 8.0 * s;
+            fonts.draw(pm, name, tx, ry + 14.0 * s, small, Weight::Bold, DIM.with_alpha(k));
+            let bx = ry + 31.0 * s;
+            let vx = fonts.draw(pm, value.as_deref().unwrap_or("—"), tx, bx, 15.0 * s, Weight::Bold, color.with_alpha(k));
+            if value.is_some() && !unit.is_empty() {
+                fonts.draw(pm, unit, vx + 3.0 * s, bx, small, Weight::Regular, DIM.with_alpha(k));
+            }
+        }
+    }
+}
+
 /// A sparkline of `ring` in `r`: its last minute, newest at the right edge, a gap where seconds are missing; the
 /// scale spans at least `min_span`. `area`: a soft fill under the line.
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +575,7 @@ mod tests {
     use island_core::{
         Note,
         activity::{Activities, Privacy, UeEvent, UeUpdate},
+        bar::{Cell, CellState},
         island::AppState,
     };
 
@@ -586,6 +644,10 @@ mod tests {
                 cases.push(a);
             }
             cases.push(live());
+            let mut modem = Activities::new(true, 10.0);
+            modem.set_cell(Some(Cell { state: CellState::Idle, ..Cell::default() }));
+            modem.toggle_cell(0);
+            cases.push(modem);
             cases.push(Activities::new(true, 10.0));
             for a in &cases {
                 for fonts in [Some(&mut empty), real.as_mut()].into_iter().flatten() {
@@ -671,6 +733,23 @@ mod tests {
         empty.ue(UeUpdate { running: true, baseline: true, ..UeUpdate::default() }, 0);
         shots.push(("5g-waiting", empty.clone(), st.clone(), Lang::Ko));
         shots.push(("5g-waiting-expanded", empty, AppState { hovered: true, ..AppState::default() }, Lang::Ko));
+        let mut modem = Activities::new(true, 10.0);
+        modem.set_cell(Some(Cell { state: CellState::Idle, quality: Some(0), ..Cell::default() }));
+        modem.toggle_cell(0);
+        shots.push(("cell-idle", modem.clone(), st.clone(), Lang::Ko));
+        modem.set_cell(Some(Cell {
+            state: CellState::Roaming,
+            tech: Some(CellTech::Nr5g),
+            operator: "Lab Mobile".into(),
+            quality: Some(74),
+            rsrp: Some(-96.0),
+            sinr: Some(14.0),
+            rsrq: Some(-9.0),
+            pci: Some(16),
+            arfcn: Some(641_280),
+            tac: Some(2048),
+        }));
+        shots.push(("cell-registered", modem, st.clone(), Lang::En));
         for (name, a, st, lang) in shots {
             let (pm, _) = frame(&mut fonts, &a, &st, s, lang);
             testkit::shot(&format!("activity-{name}-1.25.png"), &on_bar(&pm, s));

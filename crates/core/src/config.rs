@@ -17,6 +17,8 @@ pub struct Config {
     pub dock: Dock,
     /// Linux: the UE DM dashboard the bar shows. Parsed but unused on Windows.
     pub ue: Ue,
+    /// Linux: the cellular modem status. Parsed but unused on Windows.
+    pub cell: Cell,
 }
 
 /// Linux: the top bar across the island's output (workspaces, app, tray, status items, clock).
@@ -45,6 +47,13 @@ pub struct Ue {
     pub url: String,
     /// The BLER alarm: `crc_bler_new_pct` at or above this for 5 log seconds in a row (at most once a minute).
     pub bler_alarm_pct: f32,
+}
+
+/// Linux: show ModemManager status when the bar is enabled.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Cell {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -156,6 +165,7 @@ impl Default for Config {
             bar: Bar::default(),
             dock: Dock::default(),
             ue: Ue::default(),
+            cell: Cell::default(),
         }
     }
 }
@@ -181,6 +191,12 @@ impl Default for Dock {
 impl Default for Ue {
     fn default() -> Self {
         Self { url: "http://127.0.0.1:8790".into(), bler_alarm_pct: 10.0 }
+    }
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -240,13 +256,13 @@ fps = 20
     }
 
     #[test]
-    fn bar_dock_and_ue_default_on_and_take_their_keys() {
+    fn bar_dock_ue_and_cell_default_on_and_take_their_keys() {
         let d = Config::default();
-        assert!(d.bar.enabled && d.dock.enabled);
+        assert!(d.bar.enabled && d.dock.enabled && d.cell.enabled);
         assert_eq!(d.dock.pins, ["kitty", "firefox", "thunar"]);
         assert_eq!((d.dock.icon_px, d.ue.url.as_str()), (40, "http://127.0.0.1:8790"));
-        let c = Config::parse("[bar]\nenabled = false\n[dock]\npins = [\"foot\"]\n[ue]\nurl = \"\"\n").unwrap();
-        assert!(!c.bar.enabled);
+        let c = Config::parse("[bar]\nenabled = false\n[dock]\npins = [\"foot\"]\n[ue]\nurl = \"\"\n[cell]\nenabled = false\n").unwrap();
+        assert!(!c.bar.enabled && !c.cell.enabled);
         assert_eq!((c.dock.enabled, c.dock.pins.as_slice(), c.dock.icon_px), (true, ["foot".to_string()].as_slice(), 40));
         assert_eq!(c.ue.url, "");
     }

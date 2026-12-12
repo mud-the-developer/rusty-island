@@ -1,5 +1,5 @@
 //! The top bar (Linux): a graphite strip across the output. Left: workspace buttons and the focused app's name.
-//! Centre: empty, for the notch. Right: tray, UE status, 한/EN, volume, Wi-Fi, battery, clock. Status icons are vector
+//! Centre: empty, for the notch. Right: tray, UE status, 한/EN, volume, cellular, Wi-Fi, battery, clock. Status icons are vector
 //! paths, not font glyphs.
 
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     island::{FAINT, GREEN, ORANGE, TEXT, baseline, fill, rrect, stroke},
 };
 use island_core::{
-    bar::{BarHit, BarState, Battery, Ime, Net, TrayItem, Ue, Volume, clock_text},
+    bar::{BarHit, BarState, Battery, CellBar, Ime, Net, TrayItem, Ue, Volume, clock_text},
     i18n::Lang,
 };
 use tiny_skia::{FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
@@ -139,6 +139,7 @@ enum Item<'a> {
     Clock(String),
     Battery(Battery, String),
     Net(&'a Net),
+    Cell(CellBar),
     Volume(Volume, String),
     Ime(&'static str),
     Ue(&'a Ue, Option<String>),
@@ -154,6 +155,7 @@ impl Item<'_> {
         match self {
             Item::Volume(..) => Some(BarHit::Volume),
             Item::Ime(_) => Some(BarHit::Ime),
+            Item::Cell(_) => Some(BarHit::Cell),
             Item::Ue(..) => Some(BarHit::Ue),
             Item::Tray(t) => Some(BarHit::Tray(t.key.clone())),
             Item::Control(_) => Some(BarHit::ControlCenter),
@@ -173,6 +175,7 @@ impl Item<'_> {
             Item::Clock(t) => text(t),
             Item::Battery(_, t) => text(t) + px(ICON_GAP + 1.0, s) + px(BATTERY_W, s) + px(2.5, s),
             Item::Net(_) => px(ICON_W, s),
+            Item::Cell(c) => px(ICON_W, s) + px(ICON_GAP, s) + text(c.label),
             Item::Volume(_, t) => px(ICON_W, s) + px(ICON_GAP, s) + text(t),
             Item::Ime(t) => ime_box(fonts, t, s),
             Item::Ue(_, t) => px(16.0, s) + t.as_deref().map_or(0.0, |t| px(ICON_GAP, s) + text(t)),
@@ -197,6 +200,10 @@ impl Item<'_> {
                 battery(pm, b, (tx + px(ICON_GAP + 1.0, s)).round(), s);
             }
             Item::Net(n) => wifi(pm, n, x, cy, s),
+            Item::Cell(c) => {
+                cell_bars(pm, c, x, cy, s);
+                text(pm, c.label, x + px(ICON_W, s) + px(ICON_GAP, s), SUB);
+            }
             Item::Volume(v, t) => {
                 speaker(pm, v, x, cy, s);
                 text(pm, t, x + px(ICON_GAP + ICON_W, s), SUB);
@@ -247,7 +254,7 @@ fn ime_box(fonts: &Fonts, t: &str, s: f32) -> f32 {
 /// are left out, the tray's first.
 fn right(pm: &mut Pixmap, fonts: &mut Fonts, st: &BarState, lang: Lang, s: f32, start: f32, drawn: &mut BarDrawn) {
     let h = pm.height() as f32;
-    let mut items: Vec<Item> = Vec::with_capacity(8 + st.tray.len());
+    let mut items: Vec<Item> = Vec::with_capacity(10 + st.tray.len());
     // the control-center glyph at the right end, after the clock; the bell before the clock while do not disturb is on
     items.push(Item::Control(st.center_open));
     if let Some(t) = &st.clock {
@@ -261,6 +268,9 @@ fn right(pm: &mut Pixmap, fonts: &mut Fonts, st: &BarState, lang: Lang, s: f32, 
     }
     if let Some(n) = &st.net {
         items.push(Item::Net(n));
+    }
+    if let Some(c) = st.cell {
+        items.push(Item::Cell(c));
     }
     if let Some(v) = st.volume {
         items.push(Item::Volume(v, format!("{}%", v.pct)));
@@ -368,6 +378,19 @@ fn battery(pm: &mut Pixmap, b: &Battery, x: f32, s: f32) {
             // knocked out of the fill by a rim in the strip's colour
             stroke_with(pm, &p, BAR, &Stroke { width: 1.6 * s, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() });
             fill(pm, &p, TEXT);
+        }
+    }
+}
+
+/// Four ascending bars, with only recent measurements lit. Limited service keeps even lit bars subdued.
+fn cell_bars(pm: &mut Pixmap, c: &CellBar, x: f32, cy: f32, s: f32) {
+    let bottom = (cy + 6.0 * s).round();
+    let bright = if c.dim { SUB.with_alpha(0.55) } else { TEXT };
+    for i in 0..4 {
+        let h = px(3.0 + 3.0 * f32::from(i), s).max(1.0);
+        let w = px(2.5, s).max(1.0);
+        if let Some(p) = rrect(x + px(1.0 + 4.0 * f32::from(i), s), bottom - h, w, h, 0.75 * s) {
+            fill(pm, &p, if i < c.bars.unwrap_or(0) { bright } else { FAINT });
         }
     }
 }
@@ -492,6 +515,7 @@ mod tests {
             clock: Some(LocalTime { year: 2026, month: 12, day: 12, weekday: 5, hour: 3, minute: 40 }),
             battery: Some(Battery { pct: 76, charging: true, full: false, plugged: true }),
             net: Some(Net::Wifi { ssid: "lab".into(), bars: 3 }),
+            cell: Some(CellBar { label: "LTE", bars: Some(3), dim: false }),
             volume: Some(Volume { pct: 40, muted: false }),
             ime: Some(Ime::Hangul),
             tray: vec![tray("Fcitx"), tray("nm")],
@@ -537,7 +561,7 @@ mod tests {
         let mut pm = Pixmap::new(1800, 35).unwrap();
         let d = draw_bar(&mut pm, &mut fonts, &full_state("Firefox"), &l);
         assert_sane(&d, &pm, &l);
-        for hit in [BarHit::Workspace(11), BarHit::Workspace(14), BarHit::Volume, BarHit::Ime, BarHit::Ue] {
+        for hit in [BarHit::Workspace(11), BarHit::Workspace(14), BarHit::Volume, BarHit::Ime, BarHit::Ue, BarHit::Cell] {
             assert!(d.rect_of(&hit).is_some(), "{hit:?}");
         }
         let fcitx = BarHit::Tray(TrayKey { service: ":1.Fcitx".into(), path: "/StatusNotifierItem".into() });
@@ -546,6 +570,10 @@ mod tests {
         let (vx, _, _, _) = d.rect_of(&BarHit::Volume).unwrap();
         assert!(fx < ux && ux < vx, "tray, UE, then volume from left to right");
         assert_eq!(d.at(vx + 1.0, 34.0), Some(&BarHit::Volume), "cells span the bar's height");
+        let (cx, _, cw, _) = d.rect_of(&BarHit::Cell).unwrap();
+        assert!(vx < cx);
+        assert_eq!(d.at(cx + cw / 2.0, 17.0), Some(&BarHit::Cell));
+        assert_eq!(d.at(cx + cw + 1.0, 17.0), Some(&BarHit::Status), "Wi-Fi is immediately to the right of cellular");
         assert!(d.rect_of(&BarHit::Workspace(11)).unwrap().0 < 20.0, "workspaces start at the left edge");
         assert!(gap_is_empty(&pm, &l));
     }
@@ -598,10 +626,9 @@ mod tests {
     fn a_narrow_bar_drops_the_tray_before_the_clock() {
         let mut fonts = Fonts::new(&[], &[]);
         let st = full_state("x");
-        // without fonts the right group's items are their icons: room for the clock through the volume (160 px, with
-        // the control-center glyph and the moon)
+        // Without fonts a 332 px gap leaves room for the clock through the volume, including the cellular glyph.
         let mut pm = Pixmap::new(740, 28).unwrap();
-        let l = BarLayout { scale: 1.0, center_gap_px: 400.0, lang: Lang::En };
+        let l = BarLayout { scale: 1.0, center_gap_px: 332.0, lang: Lang::En };
         let d = draw_bar(&mut pm, &mut fonts, &st, &l);
         assert_sane(&d, &pm, &l);
         assert!(d.rect_of(&BarHit::Tray(st.tray[0].key.clone())).is_none(), "the tray goes first");
@@ -623,6 +650,7 @@ mod tests {
         }
         // the other looks of the status items
         st.battery = Some(Battery { pct: 12, charging: false, full: false, plugged: false });
+        st.cell = Some(CellBar { label: "Search", bars: Some(0), dim: true });
         st.net = Some(Net::Offline);
         st.volume = Some(Volume { pct: 0, muted: true });
         st.ime = Some(Ime::Latin);

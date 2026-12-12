@@ -108,6 +108,12 @@ impl App {
             (PointerEventKind::Press { button: BTN_LEFT, .. }, Some(BarHit::Workspace(id))) => self.ctl.workspace(WorkspaceAction::Focus { id }),
             (PointerEventKind::Press { button: BTN_LEFT, .. }, Some(BarHit::Volume)) => self.ctl.volume(VolumeOp::ToggleMute),
             (PointerEventKind::Press { button: BTN_LEFT, .. }, Some(BarHit::Ime)) => self.ctl.ime_toggle(),
+            (PointerEventKind::Press { button: BTN_LEFT, .. }, Some(BarHit::Cell)) => {
+                let now = self.now();
+                if self.island.activities.toggle_cell(now) {
+                    self.activities_changed();
+                }
+            }
             (PointerEventKind::Press { button: BTN_LEFT, .. }, Some(BarHit::Ue)) => {
                 self.ctl.open_url(&format!("{}/", self.island.config.ue.url.trim_end_matches('/')));
             }

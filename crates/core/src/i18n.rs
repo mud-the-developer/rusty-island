@@ -1,6 +1,8 @@
 //! English and Korean labels. The language comes from (in order) the `RUSTY_ISLAND_LANGUAGE` variable, the config
 //! file's `language`, and the system locale, as the niri control center picks it.
 
+use crate::bar::CellState;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     En,
@@ -28,10 +30,13 @@ pub enum Key {
     Notification,
     Nothing,
     NowPlaying,
+    CellSearch,
+    CellRegistration(CellState),
 }
 
 #[must_use]
 pub fn t(lang: Lang, key: Key) -> &'static str {
+    use CellState::*;
     use Key::*;
     match (lang, key) {
         (Lang::En, Desktop) => "Desktop",
@@ -48,6 +53,32 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::Ko, Nothing) => "재생 중인 항목 없음",
         (Lang::En, NowPlaying) => "Now playing",
         (Lang::Ko, NowPlaying) => "지금 재생 중",
+        (Lang::En, CellSearch) => "Search",
+        (Lang::Ko, CellSearch) => "검색",
+        (Lang::En, CellRegistration(Idle)) => "Idle",
+        (Lang::Ko, CellRegistration(Idle)) => "대기",
+        (Lang::En, CellRegistration(Home)) => "Home",
+        (Lang::Ko, CellRegistration(Home)) => "홈망",
+        (Lang::En, CellRegistration(Searching)) => "Searching",
+        (Lang::Ko, CellRegistration(Searching)) => "검색 중",
+        (Lang::En, CellRegistration(Denied)) => "Denied",
+        (Lang::Ko, CellRegistration(Denied)) => "거부",
+        (Lang::En, CellRegistration(Unknown)) => "Unknown",
+        (Lang::Ko, CellRegistration(Unknown)) => "알 수 없음",
+        (Lang::En, CellRegistration(Roaming)) => "Roaming",
+        (Lang::Ko, CellRegistration(Roaming)) => "로밍",
+        (Lang::En, CellRegistration(HomeSmsOnly)) => "Home · SMS only",
+        (Lang::Ko, CellRegistration(HomeSmsOnly)) => "홈망 · 문자만 가능",
+        (Lang::En, CellRegistration(RoamingSmsOnly)) => "Roaming · SMS only",
+        (Lang::Ko, CellRegistration(RoamingSmsOnly)) => "로밍 · 문자만 가능",
+        (Lang::En, CellRegistration(EmergencyOnly)) => "Emergency only",
+        (Lang::Ko, CellRegistration(EmergencyOnly)) => "긴급 통화만 가능",
+        (Lang::En, CellRegistration(HomeCsfbNotPreferred)) => "Home · CSFB not preferred",
+        (Lang::Ko, CellRegistration(HomeCsfbNotPreferred)) => "홈망 · CSFB 비선호",
+        (Lang::En, CellRegistration(RoamingCsfbNotPreferred)) => "Roaming · CSFB not preferred",
+        (Lang::Ko, CellRegistration(RoamingCsfbNotPreferred)) => "로밍 · CSFB 비선호",
+        (Lang::En, CellRegistration(AttachedRlos)) => "Attached for restricted services",
+        (Lang::Ko, CellRegistration(AttachedRlos)) => "제한 서비스에 연결됨",
     }
 }
 

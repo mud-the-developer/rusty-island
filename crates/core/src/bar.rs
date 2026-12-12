@@ -15,6 +15,7 @@ pub struct BarState {
     pub clock: Option<LocalTime>,
     pub battery: Option<Battery>,
     pub net: Option<Net>,
+    pub cell: Option<CellBar>,
     pub volume: Option<Volume>,
     pub ime: Option<Ime>,
     /// The StatusNotifierItems in registration order (at most 32; `Passive` ones are not here).
@@ -80,6 +81,137 @@ pub enum Net {
     Offline,
 }
 
+/// The rendered part of the modem state. Signal metrics and cell IDs do not affect this item's redraws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellBar {
+    pub label: &'static str,
+    /// None means ModemManager has no recent measurement, not a measured zero.
+    pub bars: Option<u8>,
+    pub dim: bool,
+}
+
+/// The cellular modem when enabled and powered on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cell {
+    pub state: CellState,
+    pub tech: Option<CellTech>,
+    pub operator: String,
+    pub quality: Option<u8>,
+    pub rsrp: Option<f32>,
+    pub sinr: Option<f32>,
+    pub rsrq: Option<f32>,
+    pub pci: Option<u32>,
+    pub arfcn: Option<u32>,
+    pub tac: Option<u32>,
+}
+
+/// ModemManager's access technologies, grouped by generation for display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellTech {
+    Nr5g,
+    Lte,
+    ThirdGen,
+    SecondGen,
+}
+
+impl CellTech {
+    /// The newest generation wins when the modem reports more than one.
+    #[must_use]
+    pub fn from_mask(mask: u32) -> Option<Self> {
+        const NR: u32 = 1 << 15;
+        const LTE: u32 = (1 << 14) | (1 << 16) | (1 << 17); // LTE, Cat-M, NB-IoT
+        const THIRD: u32 = (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9); // UMTS, HSDPA/HSUPA/HSPA/HSPA+
+        const SECOND: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4); // GSM, GSM Compact, GPRS, EDGE
+        [(NR, Self::Nr5g), (LTE, Self::Lte), (THIRD, Self::ThirdGen), (SECOND, Self::SecondGen)]
+            .into_iter()
+            .find_map(|(bits, tech)| (mask & bits != 0).then_some(tech))
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nr5g => "5G",
+            Self::Lte => "LTE",
+            Self::ThirdGen => "3G",
+            Self::SecondGen => "2G",
+        }
+    }
+}
+
+/// `MMModem3gppRegistrationState`; keep even the limited-service states distinct in the notch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CellState {
+    Idle,
+    Home,
+    Searching,
+    Denied,
+    #[default]
+    Unknown,
+    Roaming,
+    HomeSmsOnly,
+    RoamingSmsOnly,
+    EmergencyOnly,
+    HomeCsfbNotPreferred,
+    RoamingCsfbNotPreferred,
+    AttachedRlos,
+}
+
+impl From<u32> for CellState {
+    fn from(state: u32) -> Self {
+        match state {
+            0 => Self::Idle,
+            1 => Self::Home,
+            2 => Self::Searching,
+            3 => Self::Denied,
+            5 => Self::Roaming,
+            6 => Self::HomeSmsOnly,
+            7 => Self::RoamingSmsOnly,
+            8 => Self::EmergencyOnly,
+            9 => Self::HomeCsfbNotPreferred,
+            10 => Self::RoamingCsfbNotPreferred,
+            11 => Self::AttachedRlos,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl CellState {
+    #[must_use]
+    pub fn registered(self) -> bool {
+        matches!(self, Self::Home | Self::Roaming | Self::HomeSmsOnly | Self::RoamingSmsOnly | Self::HomeCsfbNotPreferred | Self::RoamingCsfbNotPreferred)
+    }
+}
+
+impl Cell {
+    /// Stale samples must not stand in for a measurement of zero.
+    #[must_use]
+    pub fn recent_quality(q: u32, recent: bool) -> Option<u8> {
+        recent.then_some(q.min(100) as u8)
+    }
+
+    /// Collapses the registration words to the short status on the bar.
+    #[must_use]
+    pub fn bar(&self, lang: Lang) -> CellBar {
+        use crate::i18n::{Key, t};
+        let dim = !self.state.registered();
+        let label = match self.state {
+            CellState::Idle | CellState::Searching | CellState::Unknown => t(lang, Key::CellSearch),
+            CellState::Denied => t(lang, Key::CellRegistration(CellState::Denied)),
+            CellState::EmergencyOnly => "SOS",
+            CellState::AttachedRlos => "RLOS",
+            _ => self.tech.map_or("—", CellTech::label),
+        };
+        let bars = self.quality.map(|q| match q {
+            0 => 0,
+            1..=24 => 1,
+            25..=49 => 2,
+            50..=74 => 3,
+            _ => 4,
+        });
+        CellBar { label, bars, dim }
+    }
+}
+
 /// The default PipeWire sink.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Volume {
@@ -143,6 +275,8 @@ pub enum BarHit {
     Tray(TrayKey),
     /// Open the dashboard.
     Ue,
+    /// Toggle the cellular modem's notch view.
+    Cell,
     /// The control-center glyph at the right end: open or close the control center.
     ControlCenter,
     /// The do-not-disturb bell (shown while it is on): opens the control center too.
@@ -174,6 +308,60 @@ pub fn clock_text(t: &LocalTime, lang: Lang) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newest_cell_technology_wins_including_lte_variants() {
+        assert_eq!(CellTech::from_mask((1 << 15) | (1 << 14) | (1 << 5)), Some(CellTech::Nr5g));
+        for bit in [14, 16, 17] {
+            assert_eq!(CellTech::from_mask((1 << bit) | (1 << 4)), Some(CellTech::Lte));
+        }
+        for bit in 5..=9 {
+            assert_eq!(CellTech::from_mask((1 << bit) | (1 << 1)), Some(CellTech::ThirdGen));
+        }
+        for bit in 1..=4 {
+            assert_eq!(CellTech::from_mask(1 << bit), Some(CellTech::SecondGen));
+        }
+        assert_eq!(CellTech::from_mask(1 | (1 << 13)), None);
+    }
+
+    #[test]
+    fn cell_bars_distinguish_stale_quality_from_a_recent_zero() {
+        let mut c = Cell { state: CellState::Home, ..Cell::default() };
+        for (quality, bars) in [(0, 0), (1, 1), (24, 1), (25, 2), (49, 2), (50, 3), (74, 3), (75, 4), (100, 4)] {
+            c.quality = Cell::recent_quality(quality, true);
+            assert_eq!(c.bar(Lang::En).bars, Some(bars));
+            c.quality = Cell::recent_quality(quality, false);
+            assert_eq!(c.bar(Lang::En).bars, None);
+        }
+    }
+
+    #[test]
+    fn cell_registration_collapses_only_on_the_bar() {
+        use crate::i18n::{Key, t};
+        let cases = [
+            ("Idle", "대기", "Search", "검색"),
+            ("Home", "홈망", "LTE", "LTE"),
+            ("Searching", "검색 중", "Search", "검색"),
+            ("Denied", "거부", "Denied", "거부"),
+            ("Unknown", "알 수 없음", "Search", "검색"),
+            ("Roaming", "로밍", "LTE", "LTE"),
+            ("Home · SMS only", "홈망 · 문자만 가능", "LTE", "LTE"),
+            ("Roaming · SMS only", "로밍 · 문자만 가능", "LTE", "LTE"),
+            ("Emergency only", "긴급 통화만 가능", "SOS", "SOS"),
+            ("Home · CSFB not preferred", "홈망 · CSFB 비선호", "LTE", "LTE"),
+            ("Roaming · CSFB not preferred", "로밍 · CSFB 비선호", "LTE", "LTE"),
+            ("Attached for restricted services", "제한 서비스에 연결됨", "RLOS", "RLOS"),
+        ];
+        for (n, (en, ko, short_en, short_ko)) in cases.into_iter().enumerate() {
+            let state = CellState::from(n as u32);
+            let c = Cell { state, tech: Some(CellTech::Lte), ..Cell::default() };
+            let key = Key::CellRegistration(state);
+            assert_eq!(t(Lang::En, key), en);
+            assert_eq!(t(Lang::Ko, key), ko);
+            assert_eq!((c.bar(Lang::En).label, c.bar(Lang::Ko).label), (short_en, short_ko));
+            assert_eq!(c.bar(Lang::En).dim, short_en != "LTE");
+        }
+    }
 
     #[test]
     fn the_clock_reads_like_the_menu_bar_in_both_languages() {

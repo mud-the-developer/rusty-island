@@ -10,7 +10,7 @@
 
 use island_core::{
     Media, Note, Snapshot, Urgency,
-    bar::{BarState, Battery, Ime, LocalTime, Net, TrayItem, TrayKey, Ue, Volume, Workspace},
+    bar::{BarState, Battery, Cell, Ime, LocalTime, Net, TrayItem, TrayKey, Ue, Volume, Workspace},
     config::Config,
     control::Profile,
     dock::{self, AppLook, Badges, DockItem, NiriWindow},
@@ -36,6 +36,8 @@ pub enum DeskMsg {
     Power(Option<Battery>),
     /// The Wi-Fi link changed (None: NetworkManager absent or no Wi-Fi device). From `net.rs`.
     Net(Option<Net>),
+    /// The visible cellular modem changed (None: absent or off). From `modem.rs`.
+    Cell(Option<Cell>),
     /// The default sink's volume or mute changed (None: no sink, or pactl/wpctl absent). From `audio.rs`.
     Audio(Option<Volume>),
     /// fcitx5's input method changed (None: fcitx5 absent). From `ime.rs`.
@@ -314,6 +316,7 @@ impl Desk {
             DeskMsg::Expire { .. }
             | DeskMsg::Control(_)
             | DeskMsg::TrayMenu(..)
+            | DeskMsg::Cell(_)
             | DeskMsg::Activity(_)
             | DeskMsg::Center(_)
             | DeskMsg::Dock(_)

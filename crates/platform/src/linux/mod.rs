@@ -22,6 +22,7 @@ pub mod icons;
 pub mod ime;
 mod keyboard;
 pub mod launcher;
+mod modem;
 pub mod mpris;
 pub mod net;
 pub mod niri;
@@ -53,6 +54,7 @@ use self::{
 use crate::Island;
 use island_core::{
     Note, Snapshot,
+    activity::Activity,
     island::{AppEvent, Effect},
     launcher::Command,
 };
@@ -155,7 +157,7 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
     island.event(AppEvent::SnapshotUpdated { snapshot: last.clone(), now_ms: 0 });
     let (tx, rx) = channel::channel();
     // with `[bar] enabled` the bar's readers start too; their parts land in `desk` and `apply` says which view changed
-    let ctl = match DeskCtl::start(tx, &island.config) {
+    let ctl = match DeskCtl::start(tx.clone(), &island.config) {
         Ok(ctl) => ctl,
         Err(StartError::NameTaken { owner }) => {
             eprintln!("rusty-island: the bus name is taken ({owner}); stop the other notification server (mako?) or island first");
@@ -163,6 +165,7 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
         }
         Err(StartError::Bus(e)) => return Err(format!("the session bus: {e}")),
     };
+    let cell = (island.config.bar.enabled && island.config.cell.enabled).then(|| modem::spawn(tx));
 
     let mut app = App {
         island,
@@ -187,6 +190,8 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
         output: None,
         surface: None,
         bar: None,
+        cell,
+        cell_timer: None,
         dock: None,
         popup: None,
         menu_ask: None,
@@ -263,6 +268,9 @@ struct App {
     surface: Option<IslandSurface>,
     /// The bar (`[bar] enabled`).
     bar: Option<Bar>,
+    cell: Option<modem::View>,
+    /// The modem's absolute expiry is one wakeup, not a reason to redraw every tick.
+    cell_timer: Option<(u64, RegistrationToken)>,
     /// The dock (`[dock] enabled`).
     dock: Option<Dock>,
     /// The open popup (a tray item's menu, a dock app's menu).
@@ -341,14 +349,38 @@ impl App {
         for fx in self.island.event(e) {
             self.effect(fx);
         }
+        self.sync_cell_view();
         self.keep_ticking();
         self.animate();
     }
 
     /// W1 changed `self.island.activities`: tick while one waits for its deadline, and draw what it shows.
     fn activities_changed(&mut self) {
+        self.sync_cell_view();
         self.keep_ticking();
         self.animate();
+    }
+
+    /// Keep the absolute close timer even when another activity covers the view. Poll only when it actually wins.
+    fn sync_cell_view(&mut self) {
+        let Some(cell) = &mut self.cell else { return };
+        let deadline = self.island.activities.cell_deadline();
+        if self.cell_timer.map(|(ms, _)| ms) != deadline {
+            if let Some((_, timer)) = self.cell_timer.take() {
+                self.handle.remove(timer);
+            }
+            if let Some(ms) = deadline {
+                let timer = Timer::from_deadline(self.start + Duration::from_millis(ms));
+                let token = self.handle.insert_source(timer, |_, (), app: &mut App| {
+                    app.cell_timer = None;
+                    app.event(AppEvent::Tick { now_ms: app.now() });
+                    TimeoutAction::Drop
+                });
+                self.cell_timer = token.ok().map(|t| (ms, t));
+            }
+        }
+        let shown = self.surface.as_ref().is_some_and(|s| s.s.configured) && matches!(self.island.activities.shown(&self.island.state), Some(Activity::Cell));
+        cell.set_shown(shown);
     }
 
     /// Starts the `Tick` timer while the island waits for a deadline.
@@ -456,6 +488,17 @@ impl App {
             DeskMsg::Control(Control::Osd(kind)) => self.osd(kind),
             DeskMsg::TrayMenu(key, items) => self.open_menu(key, items),
             DeskMsg::Activity(m) => self.activity_msg(m),
+            DeskMsg::Cell(cell) => {
+                let bar = cell.as_ref().map(|c| c.bar(self.island.lang()));
+                let was_shown = matches!(self.island.activities.shown(&self.island.state), Some(Activity::Cell));
+                if self.island.activities.set_cell(cell) && was_shown {
+                    self.activities_changed();
+                }
+                if self.desk.parts.cell != bar {
+                    self.desk.parts.cell = bar;
+                    self.draw_bar();
+                }
+            }
             DeskMsg::Center(m) => self.center_msg(m),
             DeskMsg::Dock(m) => self.dock_msg(m),
             DeskMsg::Launcher(m) => self.launcher_msg(m),
@@ -585,6 +628,7 @@ impl App {
         self.close_launcher();
         self.close_prompt();
         self.surface = None;
+        self.sync_cell_view();
         self.dock = None;
         self.bar = None;
         self.output = None;
@@ -837,6 +881,7 @@ impl LayerShellHandler for App {
             Some(On::Island) => {
                 if let Some(l) = self.surface.as_mut().filter(|l| !l.s.configured) {
                     l.s.configured = true;
+                    self.sync_cell_view();
                     self.draw(16.0);
                 }
             }

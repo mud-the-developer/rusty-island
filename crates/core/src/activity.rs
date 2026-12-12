@@ -3,7 +3,7 @@
 //! microphone dots beside the notch.
 //!
 //! Priority, highest first (V7): notification banner > the user's hover / open list > feedback > OSD (1.5 s) > low
-//! battery (3 s) > IME flash (0.8 s) > charging (2.5 s) > 5G live > music (the track drop-down counts as music).
+//! battery (3 s) > IME flash (0.8 s) > charging (2.5 s) > cellular modem > 5G live > music (including the track drop-down).
 //! [`Activities::shown`] applies it against the island's [`AppState`]; the island never loses a banner to an activity.
 //!
 //! The timed activities form a queue: the one on top uses up its time, the ones below it wait (a charging animation
@@ -15,7 +15,7 @@
 //! sizes the pill with [`size`] and `island_draw` draws [`Activity`] in place of the compact notch.
 
 use crate::{
-    bar::{Battery, Ime, Ue, Volume},
+    bar::{Battery, Cell, Ime, Ue, Volume},
     island::AppState,
 };
 use serde::Deserialize;
@@ -32,20 +32,22 @@ pub enum Activity {
     Ime(Ime),
     /// The charger was plugged in (2.5 s).
     Charging { pct: u8 },
+    /// The user opened the cellular modem's view from the bar.
+    Cell,
     /// The UE dashboard collects a log: RSRP and its sparkline; `expanded` adds SINR and the RNDIS / core state. The
     /// samples are in [`Activities::ue`]. Sample-driven: no deadline.
     Ue { expanded: bool },
 }
 
 impl Activity {
-    /// The queue's order (0 first) and how long it shows; None for the sample-driven 5G view.
+    /// The queue's order (0 first) and how long it shows; Cell and UE are tracked outside the queue.
     fn timing(&self) -> Option<(u8, u64)> {
         match self {
             Self::Osd(_) => Some((0, OSD_MS)),
             Self::LowBattery { .. } => Some((1, LOW_BATTERY_MS)),
             Self::Ime(_) => Some((2, IME_MS)),
             Self::Charging { .. } => Some((3, CHARGING_MS)),
-            Self::Ue { .. } => None,
+            Self::Cell | Self::Ue { .. } => None,
         }
     }
 }
@@ -55,6 +57,8 @@ pub const OSD_MS: u64 = 1_500;
 pub const LOW_BATTERY_MS: u64 = 3_000;
 pub const IME_MS: u64 = 800;
 pub const CHARGING_MS: u64 = 2_500;
+/// The modem view closes after this long even if another activity is covering it.
+const CELL_MS: u64 = 30_000;
 /// The longest a timed activity waits under a higher one past its own length before it is dropped as stale.
 pub const SLACK_MS: u64 = 3_000;
 /// The charging animation shows at most once in this long (V6).
@@ -242,6 +246,8 @@ pub struct Activities {
     /// The last `now_ms` the queue was brought up to.
     clock_ms: u64,
     privacy: Privacy,
+    cell: Option<Cell>,
+    cell_until_ms: Option<u64>,
     live: UeLive,
     bler: Ring,
     /// The newest dashboard event id seen: only newer ones notify.
@@ -278,6 +284,9 @@ impl Activities {
     pub fn tick(&mut self, now_ms: u64) {
         let mut dt = now_ms.saturating_sub(self.clock_ms);
         self.clock_ms = self.clock_ms.max(now_ms);
+        if self.cell_until_ms.is_some_and(|until| self.clock_ms >= until) {
+            self.cell_until_ms = None;
+        }
         while dt > 0
             && let Some(top) = self.queue.first_mut()
         {
@@ -290,6 +299,39 @@ impl Activities {
             }
         }
         self.queue.retain(|e| e.stale_ms > now_ms);
+    }
+
+    /// Updates the modem data, closing its view if the bar item disappears.
+    pub fn set_cell(&mut self, cell: Option<Cell>) -> bool {
+        if !self.enabled || self.cell == cell {
+            return false;
+        }
+        if cell.is_none() {
+            self.cell_until_ms = None;
+        }
+        self.cell = cell;
+        true
+    }
+
+    /// Opens or closes the modem view on a bar click. Opening starts a new absolute deadline.
+    pub fn toggle_cell(&mut self, now_ms: u64) -> bool {
+        if self.cell.is_none() {
+            return false;
+        }
+        self.tick(now_ms);
+        self.cell_until_ms = self.cell_until_ms.is_none().then_some(now_ms + CELL_MS);
+        true
+    }
+
+    #[must_use]
+    pub fn cell(&self) -> Option<&Cell> {
+        self.cell.as_ref()
+    }
+
+    /// Unlike the queue's relative timers, this is one wakeup even while the view is preempted.
+    #[must_use]
+    pub fn cell_deadline(&self) -> Option<u64> {
+        self.cell_until_ms
     }
 
     fn drop_kind(&mut self, rank: u8) {
@@ -468,10 +510,13 @@ impl Activities {
         if let Some(e) = self.queue.first() {
             return Some(e.a.clone());
         }
+        if self.cell_until_ms.is_some() {
+            return Some(Activity::Cell);
+        }
         self.live.running.then_some(Activity::Ue { expanded: false })
     }
 
-    /// A deadline is pending (an OSD, a flash...): the caller keeps ticking. Never true for 5G alone (V3).
+    /// The timed queue is nonempty: the caller keeps ticking. Cell has its own absolute wakeup.
     #[must_use]
     pub fn waiting(&self) -> bool {
         !self.queue.is_empty()
@@ -496,13 +541,14 @@ impl Activities {
     }
 }
 
-/// The pill's size at 100 % (logical px) while it shows `a`: wider than the compact notch for an OSD, taller for the
-/// expanded 5G view.
+/// The pill's size at 100 % (logical px) while it shows `a`: wider than the compact notch for an OSD, taller for
+/// the cellular and expanded 5G views.
 #[must_use]
 pub fn size(a: &Activity) -> (f32, f32) {
     match a {
         Activity::Osd(_) | Activity::LowBattery { .. } | Activity::Charging { .. } => (300.0, 28.0),
         Activity::Ime(_) => (112.0, 64.0),
+        Activity::Cell => (340.0, 132.0),
         Activity::Ue { expanded: false } => (256.0, 28.0),
         Activity::Ue { expanded: true } => (380.0, 132.0),
     }
@@ -676,6 +722,51 @@ mod tests {
 
     fn on() -> Activities {
         Activities::new(true, 10.0)
+    }
+
+    #[test]
+    fn cell_opens_only_with_a_modem_and_closes_on_click_or_disappearance() {
+        let st = AppState::default();
+        let mut a = on();
+        assert!(!a.toggle_cell(0));
+        a.set_cell(Some(Cell::default()));
+        assert!(a.toggle_cell(1));
+        assert_eq!(a.shown(&st), Some(Activity::Cell));
+        assert_eq!(a.cell_deadline(), Some(30_001));
+        assert!(a.toggle_cell(2));
+        assert_eq!(a.shown(&st), None);
+        a.toggle_cell(3);
+        a.set_cell(None);
+        a.set_cell(Some(Cell::default()));
+        assert_eq!(a.shown(&st), None, "a reappearing modem does not reopen the view");
+        assert_eq!(a.cell_deadline(), None);
+    }
+
+    #[test]
+    fn cell_beats_ue_live_until_its_absolute_expiry() {
+        let st = AppState::default();
+        let mut a = on();
+        a.set_cell(Some(Cell::default()));
+        a.ue(running(true), 10);
+        a.toggle_cell(100);
+        a.tick(30_099);
+        assert_eq!(a.shown(&st), Some(Activity::Cell));
+        a.tick(30_100);
+        assert_eq!(a.shown(&st), Some(Activity::Ue { expanded: false }));
+        assert_eq!(a.cell_deadline(), None);
+    }
+
+    #[test]
+    fn cell_expires_even_while_a_banner_preempts_it() {
+        let mut a = on();
+        a.set_cell(Some(Cell::default()));
+        a.toggle_cell(100);
+        let banner = AppState { fresh: vec![Note::default()], ..AppState::default() };
+        assert_eq!(a.shown(&banner), None);
+        assert_eq!(a.cell_deadline(), Some(30_100), "the timer still wakes us with the banner up");
+        a.tick(30_101);
+        assert_eq!(a.shown(&AppState::default()), None);
+        assert_eq!(a.cell_deadline(), None);
     }
 
     fn bat(pct: u8, plugged: bool) -> Option<Battery> {
