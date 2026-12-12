@@ -506,6 +506,7 @@ impl App {
     fn run_command(&mut self, c: Command) {
         match c {
             Command::UeLogs(start) => self.ctl.ue_logs(start),
+            Command::UeDashboard => self.ctl.open_url(&format!("{}/", self.island.config.ue.url.trim_end_matches('/'))),
             Command::Lock => self.ctl.lock(),
             Command::Overview => self.ctl.overview(),
             Command::ToggleDnd => self.set_dnd(!self.island.state.dnd),

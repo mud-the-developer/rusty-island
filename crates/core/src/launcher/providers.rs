@@ -68,7 +68,7 @@ struct Cmd {
     keywords: &'static str,
 }
 
-fn command_list(dnd: bool) -> [Cmd; 8] {
+fn command_list(dnd: bool) -> [Cmd; 9] {
     let (dnd_en, dnd_ko) = if dnd { ("Turn Off Do Not Disturb", "방해 금지 끄기") } else { ("Turn On Do Not Disturb", "방해 금지 켜기") };
     [
         Cmd { c: Command::Lock, en: "Lock Screen", ko: "화면 잠금", keywords: "lock;swaylock;잠금" },
@@ -76,6 +76,7 @@ fn command_list(dnd: bool) -> [Cmd; 8] {
         Cmd { c: Command::ToggleDnd, en: dnd_en, ko: dnd_ko, keywords: "dnd;do not disturb;focus;notifications;방해 금지;알림" },
         Cmd { c: Command::UeLogs(true), en: "Start UE Logs", ko: "UE 로그 시작", keywords: "ue;5g;logs;dashboard;start;로그" },
         Cmd { c: Command::UeLogs(false), en: "Stop UE Logs", ko: "UE 로그 중지", keywords: "ue;5g;logs;dashboard;stop;로그" },
+        Cmd { c: Command::UeDashboard, en: "Open UE Dashboard", ko: "UE 대시보드 열기", keywords: "ue;5g;dashboard;open;대시보드" },
         Cmd { c: Command::Profile(Profile::PowerSaver), en: "Power Saver Mode", ko: "절전 모드", keywords: "power;battery;saver;profile;전원;배터리" },
         Cmd { c: Command::Profile(Profile::Balanced), en: "Balanced Power Mode", ko: "균형 모드", keywords: "power;balanced;profile;전원" },
         Cmd { c: Command::Profile(Profile::Performance), en: "Performance Mode", ko: "성능 모드", keywords: "power;performance;profile;전원" },
@@ -192,10 +193,12 @@ mod tests {
         assert_eq!(titles("lock", Lang::En), ["Lock Screen"]);
         assert_eq!(titles("잠금", Lang::En), ["Lock Screen"]);
         assert_eq!(titles("lock", Lang::Ko), ["화면 잠금"]);
-        assert_eq!(titles("", Lang::En).len(), 8);
+        assert_eq!(titles("", Lang::En).len(), 9);
         assert_eq!(commands("dnd", Lang::En, true, &h)[0].1.title, "Turn Off Do Not Disturb");
         let ue: Vec<_> = commands("5g", Lang::En, false, &h).into_iter().map(|s| s.1.action).collect();
-        assert_eq!(ue, [Action::Command(Command::UeLogs(true)), Action::Command(Command::UeLogs(false))]);
+        assert_eq!(ue.len(), 3);
+        assert!(ue.contains(&Action::Command(Command::UeDashboard)));
+        assert_eq!(titles("대시보드", Lang::Ko), ["UE 대시보드 열기"]);
     }
 
     #[test]

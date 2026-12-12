@@ -353,6 +353,7 @@ fn lead(pm: &mut Pixmap, fonts: &mut Fonts, e: &Entry, x: f32, y: f32, side: f32
                 Command::ToggleDnd => Rgba(94, 92, 230, 255),
                 Command::UeLogs(true) => GREEN,
                 Command::UeLogs(false) => RED,
+                Command::UeDashboard => BLUE,
                 Command::Profile(p) => match p {
                     island_core::control::Profile::PowerSaver => Rgba(255, 179, 0, 255),
                     island_core::control::Profile::Balanced => Rgba(52, 199, 89, 255),
@@ -458,7 +459,7 @@ fn glyph(pm: &mut Pixmap, c: Command, cx: f32, cy: f32, side: f32, bg: Rgba) {
                 fill(pm, &p, bg);
             }
         }
-        Command::UeLogs(_) => {
+        Command::UeLogs(_) | Command::UeDashboard => {
             for (i, hh) in [4.0, 7.0, 10.0, 13.0].into_iter().enumerate() {
                 let x = cx - 7.0 * u + i as f32 * 4.0 * u;
                 if let Some(p) = rrect(x, cy + 6.5 * u - hh * u, 2.6 * u, hh * u, 1.0 * u) {

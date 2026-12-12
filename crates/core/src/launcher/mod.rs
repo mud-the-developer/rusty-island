@@ -22,6 +22,8 @@ pub use history::History;
 pub enum Command {
     /// Start (true) or stop the UE dashboard's log collection.
     UeLogs(bool),
+    /// Open the UE dashboard in the browser.
+    UeDashboard,
     Lock,
     Overview,
     ToggleDnd,
@@ -35,6 +37,7 @@ impl Command {
         match self {
             Self::UeLogs(true) => "ue-start",
             Self::UeLogs(false) => "ue-stop",
+            Self::UeDashboard => "ue-dashboard",
             Self::Lock => "lock",
             Self::Overview => "overview",
             Self::ToggleDnd => "dnd",
