@@ -1,10 +1,5 @@
-//! The generic popup (V14): a menu drawn by `island_draw::draw_menu` as an `xdg_popup` of the bar or the dock,
-//! anchored to a rect on its parent, grabbed with the opening click's serial and without keyboard focus (R2). Its
-//! owner (a tray item, a dock app) hears the clicked item and the close. It closes on `popup_done`, after an action
-//! and on the next click on our other surfaces.
-//!
-//! Frozen (Main owns this file): [`Owner`], [`Parent`], [`App::open_popup`] and the owner hooks it calls
-//! (`DeskCtl::tray_menu_event` / `tray_menu_closed`; `App::dock_menu_event` / `dock_menu_closed` in `dockpanel.rs`).
+//! Owns the shared layer-parent menu: it is drawn as an `xdg_popup`, grabbed with the opening click's serial,
+//! and anchored in the parent bar, dock, or drawer's logical pixels. The owner receives the selected action.
 
 use super::{
     App, Own,
@@ -12,13 +7,18 @@ use super::{
     scale::{Map, Scale120},
     surface::Surface,
 };
-use island_core::{bar::TrayKey, menu::MenuItem};
+use island_core::{
+    bar::TrayKey,
+    dock::{self, DockAction},
+    menu::MenuItem,
+};
 use island_draw::{MenuDrawn, MenuLayout, Pixmap, draw_menu, menu_size};
 use smithay_client_toolkit::{
     seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind},
     shell::xdg::popup::Popup,
 };
 use std::time::{Duration, Instant};
+use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 
 /// Whose menu a popup is: who hears its clicks and its close.
@@ -28,6 +28,8 @@ pub(super) enum Owner {
     Tray(TrayKey),
     /// A dock app's menu (by its app id as the dock item has it): W3's `dock_menu_event` / `dock_menu_closed`.
     Dock(String),
+    /// An installed app's dock identity, captured from its drawer tile.
+    Drawer(String),
 }
 
 /// The surface a popup hangs from.
@@ -37,6 +39,8 @@ pub(super) enum Parent {
     Bar,
     /// Opens above the anchor.
     Dock,
+    /// Opens below a tile, or flips above it when constrained.
+    Drawer,
 }
 
 /// The open popup.
@@ -69,6 +73,11 @@ pub(super) struct MenuAsk {
 }
 
 impl App {
+    /// The only popup the drawer may share its keyboard focus with.
+    pub(super) fn drawer_popup_surface(&self) -> Option<&WlSurface> {
+        self.popup.as_ref().filter(|m| matches!(m.owner, Owner::Drawer(_))).map(|m| m.popup.wl_surface())
+    }
+
     /// The menu tray item `key` was asked for came: open it under the icon, when the click that asked is still the
     /// last click and at most [`MENU_WAIT`] old. Otherwise (or with nothing to show) the item hears it closed.
     pub(super) fn open_menu(&mut self, key: TrayKey, items: Vec<MenuItem>) {
@@ -87,6 +96,7 @@ impl App {
         let layer = match parent {
             Parent::Bar => self.bar.as_ref().map(|b| (&b.layer, b.s.scale120)),
             Parent::Dock => self.dock.as_ref().map(|d| (&d.layer, d.s.scale120)),
+            Parent::Drawer => self.drawer.popup_parent(),
         };
         let (Some(xdg), Some(seat), Some((layer, scale120))) = (self.xdg.as_ref(), seat, layer) else {
             self.popup_closed(owner);
@@ -108,7 +118,7 @@ impl App {
         let (ax, ay, aw, ah) = anchor;
         positioner.set_anchor_rect(ax, ay, aw.max(1), ah.max(1));
         let (edge, gravity) = match parent {
-            Parent::Bar => (xdg_positioner::Anchor::Bottom, xdg_positioner::Gravity::Bottom),
+            Parent::Bar | Parent::Drawer => (xdg_positioner::Anchor::Bottom, xdg_positioner::Gravity::Bottom),
             Parent::Dock => (xdg_positioner::Anchor::Top, xdg_positioner::Gravity::Top),
         };
         positioner.set_anchor(edge);
@@ -128,7 +138,7 @@ impl App {
             }
         };
         layer.get_popup(popup.xdg_popup());
-        // R2: no keyboard focus; the grab makes a click elsewhere on the desktop send popup_done
+        // The grab makes off-popup presses dismiss the menu rather than activate its parent.
         popup.xdg_popup().grab(&seat, serial);
         let mut s = Surface::new(&wl, self.fractional.as_ref(), scale120, &self.qh);
         s.fit(map);
@@ -160,8 +170,13 @@ impl App {
 
     /// Closes the popup, if open; its owner hears it.
     pub(super) fn close_popup(&mut self) {
-        if let Some(m) = self.popup.take() {
-            self.popup_closed(m.owner);
+        if let Some(PopupMenu { popup, owner, .. }) = self.popup.take() {
+            if matches!(owner, Owner::Drawer(_)) {
+                let surface = popup.wl_surface().clone();
+                drop(popup);
+                self.drawer_popup_closed(&surface);
+            }
+            self.popup_closed(owner);
         }
     }
 
@@ -186,6 +201,11 @@ impl App {
                     match &owner {
                         Owner::Tray(key) => self.ctl.tray_menu_event(key, id),
                         Owner::Dock(app_id) => self.dock_menu_event(app_id, id),
+                        Owner::Drawer(app_id) => match dock::action(id) {
+                            Some(DockAction::Pin) => self.set_app_pinned(app_id, true),
+                            Some(DockAction::Unpin) => self.set_app_pinned(app_id, false),
+                            _ => {}
+                        },
                     }
                     self.close_popup();
                 }
@@ -204,6 +224,7 @@ impl App {
         match owner {
             Owner::Tray(key) => self.ctl.tray_menu_closed(&key),
             Owner::Dock(app_id) => self.dock_menu_closed(&app_id),
+            Owner::Drawer(_) => {}
         }
     }
 }

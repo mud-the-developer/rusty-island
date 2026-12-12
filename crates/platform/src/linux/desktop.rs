@@ -2,7 +2,11 @@
 //! commands for the dock. Desktop IDs flatten paths under `applications/`; user overrides win before parsing.
 
 use super::{desk::DeskMsg, icons};
-use island_core::{dock::AppLook, i18n::Lang, launcher};
+use island_core::{
+    dock::{self, AppLook},
+    i18n::Lang,
+    launcher,
+};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
     collections::{HashMap, HashSet},
@@ -59,6 +63,17 @@ fn discover(dirs: &[PathBuf], env: &launcher::desktop::Env) -> Vec<launcher::App
         }
     }
     out
+}
+
+/// Normally the desktop ID is already the dock's app ID. Waydroid generates `waydroid.<package>.desktop`;
+/// keep that ID for idle apps, but respect an already pinned or running bare package ID.
+pub(super) fn dock_id<'a>(app: &'a launcher::App, pins: &[String], running: impl IntoIterator<Item = &'a str>) -> &'a str {
+    let Some(package) = app.id.strip_prefix("waydroid.").filter(|_| app.exec == "waydroid") else { return &app.id };
+    if !dock::is_pinned(pins, &app.id) && (dock::is_pinned(pins, package) || running.into_iter().any(|id| package.eq_ignore_ascii_case(id))) {
+        package
+    } else {
+        &app.id
+    }
 }
 
 /// A small text file shared by the launcher readers. Don't parse a truncated entry.
@@ -249,13 +264,15 @@ fn desktop_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Resolves an exact XDG desktop ID first; window app IDs also get a case-insensitive fallback.
+/// Resolve the desktop ID first (with a case-insensitive fallback); a bare Waydroid package can also name its
+/// generated entry, so pins and running items with that app ID keep the same icon and full launch command.
 fn find(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
     if id.is_empty() || id.contains('/') {
         return None;
     }
     let file = format!("{id}.desktop");
     let mut fallback = None;
+    let mut waydroid = None;
     for apps in dirs.iter().map(|d| d.join("applications")) {
         let exact = apps.join(&file);
         if exact.is_file() {
@@ -268,10 +285,22 @@ fn find(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
             }
             if fallback.is_none() && found.eq_ignore_ascii_case(id) {
                 fallback = Some(path);
+            } else if waydroid.is_none()
+                && found.strip_prefix("waydroid.").is_some_and(|pkg| pkg.eq_ignore_ascii_case(id))
+                && read_small(&path).is_some_and(|text| waydroid_launch(&text, id))
+            {
+                waydroid = Some(path);
             }
         }
     }
-    fallback
+    fallback.or(waydroid)
+}
+
+fn waydroid_launch(text: &str, id: &str) -> bool {
+    parse(text).exec.as_deref().and_then(split_exec).is_some_and(|args| match args.as_slice() {
+        [program, app, launch, pkg] => program.rsplit('/').next() == Some("waydroid") && app == "app" && launch == "launch" && pkg.eq_ignore_ascii_case(id),
+        _ => false,
+    })
 }
 
 /// `Name=`, `Icon=` and `Exec=` of a `.desktop` file's `[Desktop Entry]` group.
@@ -388,6 +417,31 @@ mod tests {
         assert_eq!(exec_in(&dirs, &apps[1].id).unwrap(), ["other", "--flag"]);
         assert_eq!(exec_in(&dirs, "waydroid-hidden"), None);
         assert_eq!(exec_in(&dirs, "waydroid-nodisplay"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn waydroid_uses_its_generated_desktop_id_or_a_known_bare_window_id() {
+        let root = std::env::temp_dir().join(format!("ri-desktop-waydroid-{}", std::process::id()));
+        let dir = root.join("applications");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("waydroid.org.fdroid.fdroid.desktop"),
+            "[Desktop Entry]\nType=Application\nName=F-Droid\nExec=waydroid app launch org.fdroid.fdroid\n",
+        )
+        .unwrap();
+        let dirs = [root.clone()];
+        let catalogue = discover(&dirs, &launcher::desktop::Env::default());
+        let app = &catalogue[0];
+        let canonical = dock_id(app, &[], []);
+        assert_eq!(canonical, "waydroid.org.fdroid.fdroid");
+        let bare = dock_id(app, &[], ["ORG.FDROID.FDROID"]);
+        assert_eq!(bare, "org.fdroid.fdroid");
+        assert_eq!(dock_id(app, &["ORG.FDROID.FDROID".into()], []), bare);
+        assert_eq!(dock_id(app, &[canonical.into()], [bare]), canonical);
+        for id in [bare, canonical] {
+            assert_eq!(exec_in(&dirs, id).unwrap(), ["waydroid", "app", "launch", "org.fdroid.fdroid"]);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

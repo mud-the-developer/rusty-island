@@ -8,18 +8,20 @@ use super::{
     keyboard::Key,
     launcher::{read_history, save_history},
     panels::{pixmap, scale_of},
+    popup::{Owner, Parent},
     scale::{Map, Scale120},
     surface::Surface,
 };
 use island_core::{
-    Icon,
+    Icon, dock,
     drawer::{Drawer as Catalogue, Grid, Hit, ICON, Move, ROW},
     launcher::{self, History},
 };
 use island_draw::{DrawerPainter, DrawerView, Pixmap, Rect};
 use smithay_client_toolkit::{
     compositor::FrameCallbackData,
-    seat::pointer::{AxisScroll, BTN_LEFT, PointerEvent, PointerEventKind},
+    dispatch2::Dispatch2,
+    seat::pointer::{AxisScroll, BTN_LEFT, BTN_RIGHT, PointerEvent, PointerEventKind},
     shell::{
         WaylandSurface,
         wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceConfigure},
@@ -27,7 +29,10 @@ use smithay_client_toolkit::{
     shm::slot::SlotPool,
 };
 use std::collections::HashMap;
-use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{
+    Connection, Proxy, QueueHandle,
+    protocol::{wl_callback::WlCallback, wl_surface::WlSurface},
+};
 
 const CACHE_SIZE: usize = 256;
 const ICON_BATCH: usize = 32;
@@ -124,6 +129,8 @@ struct Open {
     pointer: Option<(f32, f32)>,
     /// Clicks resolve against the displayed tiles, even if a scroll is waiting for the next frame.
     drawn_scroll: f32,
+    /// An outside press can still be in the pointer frame when the compositor dismisses the menu.
+    dismissing_menu: bool,
     /// Pointer events and icon batches share one compositor callback. Immediate paints satisfy queued redraws
     /// without cancelling the outstanding callback.
     dirty: bool,
@@ -142,8 +149,27 @@ impl Drawer {
         self.open.as_ref().is_some_and(|o| pick(&o.s))
     }
 
+    pub(super) fn surface(&self) -> Option<&WlSurface> {
+        self.open.as_ref().map(|o| o.layer.wl_surface())
+    }
+
     pub(super) fn focused(&self, surface: &WlSurface) -> bool {
-        self.open.as_ref().is_some_and(|o| o.layer.wl_surface() == surface)
+        self.surface() == Some(surface)
+    }
+
+    pub(super) fn popup_parent(&self) -> Option<(&LayerSurface, Scale120)> {
+        self.open.as_ref().map(|o| (&o.layer, o.s.scale120))
+    }
+
+    pub(super) fn menu_dismissed(&mut self, conn: &Connection, qh: &QueueHandle<App>) {
+        if let Some(o) = self.open.as_mut() {
+            o.dismissing_menu = true;
+            conn.display().sync(qh, DismissedMenu(self.generation));
+        }
+    }
+
+    pub(super) fn consume_menu_press(&mut self) -> bool {
+        self.open.as_mut().is_some_and(|o| std::mem::take(&mut o.dismissing_menu))
     }
 }
 
@@ -181,6 +207,19 @@ impl Open {
             }
         }
         want
+    }
+}
+
+/// Once the dismissal's queued events have drained, the next press belongs to the drawer again.
+struct DismissedMenu(u64);
+
+impl Dispatch2<WlCallback, App> for DismissedMenu {
+    fn event(&self, app: &mut App, _: &WlCallback, _: <WlCallback as Proxy>::Event, _: &Connection, _: &QueueHandle<App>) {
+        if app.drawer.generation == self.0
+            && let Some(o) = app.drawer.open.as_mut()
+        {
+            o.dismissing_menu = false;
+        }
     }
 }
 
@@ -223,6 +262,7 @@ impl App {
             preedit: String::new(),
             pointer: None,
             drawn_scroll: 0.0,
+            dismissing_menu: false,
             dirty: false,
             waiting_for_frame: false,
             caret: Rect::default(),
@@ -240,10 +280,13 @@ impl App {
     }
 
     pub(super) fn close_drawer(&mut self) {
-        if self.drawer.open.take().is_some() {
-            self.keyboard.text_off();
-            self.draw_dock();
+        let Some(parent) = self.drawer.open.take() else { return };
+        if self.drawer_popup_surface().is_some() {
+            self.close_popup();
         }
+        drop(parent);
+        self.keyboard.drawer_closed();
+        self.draw_dock();
     }
 
     pub(super) fn drawer_configured(&mut self, config: LayerSurfaceConfigure) {
@@ -291,6 +334,15 @@ impl App {
         }
     }
 
+    fn open_drawer_menu(&mut self, index: usize, serial: u32) {
+        let Some(o) = self.drawer.open.as_ref() else { return };
+        let Some((_, app)) = o.state.app(index) else { return };
+        let app_id = desktop::dock_id(app, &self.desk.pins, self.desk.windows.iter().map(|w| w.app_id.as_str()));
+        let item = dock::pin_item(dock::is_pinned(&self.desk.pins, app_id), self.island.lang());
+        let anchor = tile_anchor(o.grid, index, o.drawn_scroll);
+        self.open_popup(Owner::Drawer(app_id.to_owned()), Parent::Drawer, anchor, serial, vec![item]);
+    }
+
     pub(super) fn drawer_pointer(&mut self, e: &PointerEvent) {
         let Some(o) = self.drawer.open.as_mut() else { return };
         let point = (e.position.0 as f32, e.position.1 as f32);
@@ -303,10 +355,11 @@ impl App {
                 }
             }
             PointerEventKind::Leave { .. } => self.drawer_unhover(),
-            PointerEventKind::Press { button, .. } => match o.grid.hit(o.state.len(), o.drawn_scroll, point.0, point.1) {
+            PointerEventKind::Press { button, serial, .. } => match o.grid.hit(o.state.len(), o.drawn_scroll, point.0, point.1) {
                 Hit::Tile(i) if button == BTN_LEFT => self.launch_drawer_app(i),
+                Hit::Tile(i) if button == BTN_RIGHT => self.open_drawer_menu(i, serial),
                 Hit::Outside => self.close_drawer(),
-                _ => {} // The field already has focus; non-left buttons on a tile do nothing.
+                _ => {} // The search field already has focus.
             },
             PointerEventKind::Axis { vertical, .. } => {
                 let was = o.hover();
@@ -476,6 +529,15 @@ fn axis_delta(a: AxisScroll) -> f32 {
     }
 }
 
+/// Only the visible part of the displayed tile is an anchor, in surface-local logical pixels.
+fn tile_anchor(grid: Grid, index: usize, scroll: f32) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = grid.tile(index, scroll);
+    let (_, top, _, height) = grid.viewport;
+    let (left, right) = (x.floor() as i32, (x + w).ceil() as i32);
+    let (start, end) = (y.max(top).floor() as i32, (y + h).min(top + height).ceil() as i32);
+    (left, start, right - left, end - start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +577,12 @@ mod tests {
         assert_eq!(axis_delta(AxisScroll { absolute: 1.75, ..AxisScroll::default() }), 1.75);
         assert_eq!(axis_delta(AxisScroll { absolute: 15.0, discrete: 1, ..AxisScroll::default() }), ROW / 3.0);
         assert_eq!(axis_delta(AxisScroll { absolute: -7.5, value120: -60, ..AxisScroll::default() }), -ROW / 6.0);
+    }
+
+    #[test]
+    fn popup_anchors_to_the_visible_tile_not_the_unscrolled_row() {
+        let grid = Grid::new((520, 430));
+        assert_eq!(tile_anchor(grid, 0, 20.5), (39, 96, 106, 89), "partially clipped at the top");
+        assert_eq!(tile_anchor(grid, 8, 15.5), (39, 307, 106, 99), "partially clipped at the bottom");
     }
 }

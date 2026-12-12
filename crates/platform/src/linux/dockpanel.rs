@@ -367,16 +367,8 @@ impl App {
                 }
             }
             Some(DockAction::CloseAll) => item.windows.iter().for_each(|&w| self.ctl.close_window(w)),
-            Some(DockAction::Pin) => {
-                let mut pins = self.desk.pins.clone();
-                pins.push(item.app_id);
-                self.set_pins(pins);
-            }
-            Some(DockAction::Unpin) => {
-                let key = item.app_id.to_lowercase();
-                let pins = self.desk.pins.iter().filter(|p| p.to_lowercase() != key).cloned().collect();
-                self.set_pins(pins);
-            }
+            Some(DockAction::Pin) => self.set_app_pinned(app_id, true),
+            Some(DockAction::Unpin) => self.set_app_pinned(app_id, false),
             None => {}
         }
     }
@@ -386,6 +378,13 @@ impl App {
         if let Some(d) = self.dock.as_mut().filter(|d| d.menu.as_deref() == Some(app_id)) {
             d.menu = None;
             self.dock_dirty();
+        }
+    }
+
+    /// An app menu can pin an installed app even if it has no dock item yet.
+    pub(super) fn set_app_pinned(&mut self, app_id: &str, pinned: bool) {
+        if let Some(pins) = dock::set_pinned(&self.desk.pins, app_id, pinned) {
+            self.set_pins(pins);
         }
     }
 

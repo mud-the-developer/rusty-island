@@ -919,8 +919,11 @@ impl PopupHandler for App {
         }
     }
 
-    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+    fn done(&mut self, conn: &Connection, qh: &QueueHandle<Self>, popup: &Popup) {
         if self.popup.as_ref().is_some_and(|m| m.is(popup)) {
+            if self.drawer_popup_surface().is_some() {
+                self.drawer.menu_dismissed(conn, qh);
+            }
             self.close_popup();
         }
     }
@@ -984,6 +987,9 @@ impl PointerHandler for App {
                     self.menu_ask = None;
                     if self.popup.is_some() {
                         self.close_popup();
+                        continue;
+                    }
+                    if on == On::Drawer && self.drawer.consume_menu_press() {
                         continue;
                     }
                 }

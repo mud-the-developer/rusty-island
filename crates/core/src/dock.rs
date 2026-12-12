@@ -146,6 +146,25 @@ fn same(a: &str, b: &str) -> bool {
     !a.is_empty() && (a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase())
 }
 
+/// Pins and window IDs use the same case-insensitive identity.
+#[must_use]
+pub fn is_pinned(pins: &[String], app_id: &str) -> bool {
+    pins.iter().any(|pin| same(pin, app_id))
+}
+
+/// Append a new pin (including an idle app), or remove every spelling of an existing pin.
+#[must_use]
+pub fn set_pinned(pins: &[String], app_id: &str, pinned: bool) -> Option<Vec<String>> {
+    if app_id.is_empty() || pinned == is_pinned(pins, app_id) {
+        return None;
+    }
+    Some(if pinned {
+        pins.iter().cloned().chain(std::iter::once(app_id.to_owned())).collect()
+    } else {
+        pins.iter().filter(|pin| !same(pin, app_id)).cloned().collect()
+    })
+}
+
 impl Badges {
     /// The notes, niri's windows or the focused window changed: notes of the focused window's app count as read
     /// (now and while it keeps focus). True when a badge may have changed (the dock is redrawn).
@@ -205,7 +224,7 @@ pub fn magnify(centres: &[f32], cursor: Option<f32>, pitch: f32) -> Vec<f32> {
     centres.iter().map(|&x| 1.0 + (MAGNIFY - 1.0) * bell(x)).collect()
 }
 
-/// What the dock's right-click menu does. W3 may change this enum freely (no other caller).
+/// Actions shared by the dock and app drawer menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockAction {
     NewWindow,
@@ -255,16 +274,23 @@ pub fn menu(item: &DockItem, lang: Lang) -> Vec<MenuItem> {
         }
     }
     items.push(separator(-2));
-    items.push(match (item.pinned, ko) {
-        (false, false) => entry(DockAction::Pin, "Pin to Dock"),
-        (false, true) => entry(DockAction::Pin, "독에 고정"),
-        (true, false) => entry(DockAction::Unpin, "Unpin from Dock"),
-        (true, true) => entry(DockAction::Unpin, "독 고정 해제"),
-    });
+    items.push(pin_item(item.pinned, lang));
     items
 }
 
-/// The action of menu item `id` (from [`menu`]).
+/// The pin toggle shown both on the dock and on an app drawer tile.
+#[must_use]
+pub fn pin_item(pinned: bool, lang: Lang) -> MenuItem {
+    let (action, label) = match (pinned, lang) {
+        (false, Lang::En) => (DockAction::Pin, "Pin to dock"),
+        (false, Lang::Ko) => (DockAction::Pin, "Dock에 고정"),
+        (true, Lang::En) => (DockAction::Unpin, "Unpin from dock"),
+        (true, Lang::Ko) => (DockAction::Unpin, "Dock에서 제거"),
+    };
+    MenuItem { id: action.id(), label: label.into(), enabled: true, visible: true, ..MenuItem::default() }
+}
+
+/// The action of a dock or drawer menu item.
 #[must_use]
 pub fn action(id: i32) -> Option<DockAction> {
     DockAction::ALL.into_iter().find(|a| a.id() == id)
@@ -469,10 +495,37 @@ mod tests {
         assert_eq!(en.iter().filter(|l| l.2).count(), 2, "separators between the groups");
         assert!(en.iter().any(|l| l.1 == "Close All 2 Windows"));
         let ko = labels(&two, Lang::Ko);
-        assert_eq!(ko.iter().filter(|l| !l.2).map(|l| l.1.as_str()).collect::<Vec<_>>(), ["새 창", "닫기", "창 2개 모두 닫기", "독 고정 해제"]);
+        assert_eq!(ko.iter().filter(|l| !l.2).map(|l| l.1.as_str()).collect::<Vec<_>>(), ["새 창", "닫기", "창 2개 모두 닫기", "Dock에서 제거"]);
         assert!(menu(&two, Lang::En).iter().all(|m| m.visible && (m.separator || m.enabled)));
         assert_eq!(action(-1), None, "a separator does nothing");
         assert_eq!(action(99), None);
+    }
+
+    #[test]
+    fn pin_menu_reflects_case_insensitive_membership_in_both_languages() {
+        let pins = ["FireFox".into()];
+        for (id, lang, act, label) in [
+            ("firefox", Lang::En, DockAction::Unpin, "Unpin from dock"),
+            ("FIREFOX", Lang::Ko, DockAction::Unpin, "Dock에서 제거"),
+            ("thunar", Lang::En, DockAction::Pin, "Pin to dock"),
+            ("thunar", Lang::Ko, DockAction::Pin, "Dock에 고정"),
+        ] {
+            let item = pin_item(is_pinned(&pins, id), lang);
+            assert_eq!((action(item.id), item.label.as_str()), (Some(act), label));
+        }
+    }
+
+    #[test]
+    fn an_idle_app_can_be_pinned_then_unpinned_by_desktop_id() {
+        let pins = ["kitty".into()];
+        let updated = set_pinned(&pins, "org.gnome.Nautilus", true).unwrap();
+        assert_eq!(updated, ["kitty", "org.gnome.Nautilus"]);
+        let folded = fold(&updated, &[], None, &HashMap::new());
+        assert!(folded[1].pinned && !folded[1].running());
+        let folded = fold(&updated, &[win(7, "org.Gnome.Nautilus", Some(7))], None, &HashMap::new());
+        assert_eq!(folded.iter().filter(|item| item.running()).map(|item| (&item.app_id, item.pinned)).collect::<Vec<_>>(), [(&updated[1], true)]);
+        assert_eq!(set_pinned(&updated, "ORG.GNOME.NAUTILUS", true), None);
+        assert_eq!(set_pinned(&updated, "ORG.GNOME.NAUTILUS", false).unwrap(), pins);
     }
 
     #[test]

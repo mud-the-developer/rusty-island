@@ -9,7 +9,7 @@ use smithay_client_toolkit::{
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::GlobalList,
-    protocol::{wl_keyboard::WlKeyboard, wl_seat::WlSeat, wl_surface::WlSurface},
+    protocol::{wl_callback::WlCallback, wl_keyboard::WlKeyboard, wl_seat::WlSeat, wl_surface::WlSurface},
 };
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3,
@@ -24,6 +24,7 @@ pub(super) struct Keyboard {
     wl: Option<WlKeyboard>,
     /// The surface with keyboard focus.
     focus: Option<WlSurface>,
+    drawer_focus_check: Option<WlCallback>,
     mods: Modifiers,
     text: Option<TextInput>,
 }
@@ -121,6 +122,11 @@ impl Keyboard {
             t.ti.commit();
         }
     }
+
+    pub(super) fn drawer_closed(&mut self) {
+        self.drawer_focus_check = None;
+        self.text_off();
+    }
 }
 
 impl App {
@@ -129,7 +135,7 @@ impl App {
         if self.keyboard.wl.is_some() {
             return;
         }
-        let repeat = Box::new(|app: &mut App, _: &WlKeyboard, e: KeyEvent| app.key(&e));
+        let repeat = Box::new(|app: &mut App, _: &WlKeyboard, e: KeyEvent| app.key(&e, true));
         match self.seats.get_keyboard_with_repeat(qh, seat, None, self.handle.clone(), repeat) {
             Ok(wl) => {
                 self.keyboard.wl = Some(wl);
@@ -166,15 +172,38 @@ impl App {
     }
 
     /// A key was pressed or repeats: only the surface with keyboard focus sees it.
-    fn key(&mut self, e: &KeyEvent) {
+    fn key(&mut self, e: &KeyEvent, repeat: bool) {
         let Some(k) = action(e.keysym, e.utf8.as_deref(), self.keyboard.mods) else { return };
         let Some(focus) = self.keyboard.focus.clone() else { return };
+        if repeat && k == Key::Close && self.drawer.focused(&focus) {
+            return;
+        }
+        if self.drawer_popup_surface().is_some_and(|popup| self.drawer.focused(&focus) || popup == &focus) {
+            if k == Key::Close {
+                self.close_popup();
+            }
+            return;
+        }
         if self.prompt.find(&|s| s.is(&focus)) {
             self.prompt_key(k);
         } else if self.launcher.focused(&focus) {
             self.launcher_key(k);
         } else if self.drawer.focused(&focus) {
             self.drawer_key(k);
+        }
+    }
+
+    fn check_drawer_focus(&mut self, conn: &Connection, parent: WlSurface, settling: bool) {
+        self.keyboard.drawer_focus_check = Some(conn.display().sync(&self.qh, DrawerFocusCheck { parent, settling }));
+    }
+
+    /// The old popup surface may already be destroyed by the time a keyboard leave arrives.
+    pub(super) fn drawer_popup_closed(&mut self, popup: &WlSurface) {
+        if let Some(parent) = self.drawer.surface()
+            && (self.keyboard.focus.as_ref() == Some(popup) || self.keyboard.drawer_focus_check.is_some())
+            && let Some(backend) = parent.backend().upgrade()
+        {
+            self.check_drawer_focus(&Connection::from_backend(backend), parent.clone(), true);
         }
     }
 
@@ -231,30 +260,65 @@ impl KeyboardHandler for App {
         self.keyboard.focus = Some(surface.clone());
     }
 
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, _: u32) {
+    fn leave(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, _: u32) {
         if self.keyboard.focus.as_ref() == Some(surface) {
             self.keyboard.focus = None;
         }
         // Search surfaces close on focus loss; the password prompt waits for an answer.
         if self.launcher.focused(surface) {
             self.close_launcher();
-        } else if self.drawer.focused(surface) {
-            self.close_drawer();
+        } else if let Some(parent) = self.drawer.surface()
+            && owns_drawer_focus(parent, self.drawer_popup_surface(), Some(surface))
+            && self.keyboard.drawer_focus_check.is_none()
+        {
+            if self.drawer_popup_surface().is_some() {
+                // Leave can mean another in-client surface received focus; wait for its enter before closing.
+                self.check_drawer_focus(conn, parent.clone(), false);
+            } else {
+                self.close_drawer();
+            }
         }
     }
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, e: KeyEvent) {
-        self.key(&e);
+        self.key(&e, false);
     }
 
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, e: KeyEvent) {
-        self.key(&e);
+        self.key(&e, true);
     }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, _: KeyEvent) {}
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, mods: Modifiers, _: RawModifiers, _: u32) {
         self.keyboard.mods = mods;
+    }
+}
+
+fn owns_drawer_focus<T: PartialEq>(parent: &T, popup: Option<&T>, focused: Option<&T>) -> bool {
+    focused.is_some_and(|focus| focus == parent || Some(focus) == popup)
+}
+
+struct DrawerFocusCheck {
+    parent: WlSurface,
+    settling: bool,
+}
+
+impl Dispatch2<WlCallback, App> for DrawerFocusCheck {
+    fn event(&self, app: &mut App, callback: &WlCallback, _: <WlCallback as Proxy>::Event, conn: &Connection, _: &QueueHandle<App>) {
+        if app.keyboard.drawer_focus_check.as_ref() != Some(callback) {
+            return;
+        }
+        app.keyboard.drawer_focus_check = None;
+        if !app.drawer.focused(&self.parent) || owns_drawer_focus(&self.parent, app.drawer_popup_surface(), app.keyboard.focus.as_ref()) {
+            return;
+        }
+        if self.settling {
+            // A compositor may restore layer focus at the end of the dispatch that destroyed the popup.
+            app.check_drawer_focus(conn, self.parent.clone(), false);
+        } else {
+            app.close_drawer();
+        }
     }
 }
 
@@ -274,6 +338,16 @@ impl Dispatch2<ZwpTextInputV3, App> for Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_transfers_within_the_drawer_but_not_to_another_surface() {
+        let (drawer, menu, unrelated) = (1, 2, 3);
+        assert!(owns_drawer_focus(&drawer, Some(&menu), Some(&menu)));
+        assert!(owns_drawer_focus(&drawer, None, Some(&drawer)), "focus restored after closing the menu");
+        assert!(!owns_drawer_focus(&drawer, Some(&menu), Some(&unrelated)));
+        assert!(!owns_drawer_focus(&drawer, Some(&menu), None), "focus on another client");
+        assert!(!owns_drawer_focus(&drawer, None, Some(&menu)), "a closed popup no longer owns focus");
+    }
 
     fn m(ctrl: bool, shift: bool) -> Modifiers {
         Modifiers { ctrl, shift, ..Modifiers::default() }
