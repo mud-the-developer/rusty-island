@@ -514,10 +514,11 @@ struct CellIds {
     tac: Option<u32>,
 }
 
+/// The first serving cell of the shown RAT. `cell-type` is ModemManager's `MMCellType` (LTE 5, 5GNR 6).
 fn serving_cell(cells: &[Props], tech: Option<CellTech>) -> CellIds {
     let (cell_type, channel) = match tech {
-        Some(CellTech::Lte) => (4_u32, "earfcn"),
-        Some(CellTech::Nr5g) => (5_u32, "nrarfcn"),
+        Some(CellTech::Lte) => (5_u32, "earfcn"),
+        Some(CellTech::Nr5g) => (6_u32, "nrarfcn"),
         _ => return CellIds::default(),
     };
     let Some(c) = cells.iter().find(|c| get(c, "serving") == Some(true) && get(c, "cell-type") == Some(cell_type)) else {
@@ -538,6 +539,7 @@ mod tests {
             ("physical-ci".into(), OwnedValue::try_from(Value::from(pci)).unwrap()),
             ("tac".into(), OwnedValue::try_from(Value::from(tac)).unwrap()),
             ("earfcn".into(), 1800_u32.into()),
+            ("nrarfcn".into(), 636_666_u32.into()),
         ]
         .into()
     }
@@ -562,6 +564,8 @@ mod tests {
         assert!(visible(&modem));
         let lte = cell(&modem);
         assert_eq!((lte.quality, lte.rsrp, lte.sinr, lte.rsrq), (None, Some(-99.0), Some(5.0), Some(-8.0)));
+        modem.get_mut(MODEM).unwrap().insert("SignalQuality".into(), OwnedValue::try_from(Value::new((64_u32, true))).unwrap());
+        assert_eq!(cell(&modem).quality, Some(64));
         modem.get_mut(MODEM).unwrap().insert("AccessTechnologies".into(), ((1_u32 << 14) | (1_u32 << 15)).into());
         assert_eq!(cell(&modem).sinr, Some(13.0));
         modem.get_mut(GPP).unwrap().insert("RegistrationState".into(), 0_u32.into());
@@ -573,8 +577,9 @@ mod tests {
 
     #[test]
     fn serving_cell_skips_neighbours_and_other_rats_and_parses_hex_pci_and_tac() {
-        let cells = [info(false, 4, "a", "b"), info(true, 5, "c", "d"), info(true, 4, "10", "1f"), info(true, 4, "20", "2f")];
+        let cells = [info(false, 5, "a", "b"), info(true, 6, "c", "d"), info(true, 5, "10", "1f"), info(true, 5, "20", "2f")];
         assert_eq!(serving_cell(&cells, Some(CellTech::Lte)), CellIds { pci: Some(16), arfcn: Some(1800), tac: Some(31) });
+        assert_eq!(serving_cell(&cells, Some(CellTech::Nr5g)), CellIds { pci: Some(12), arfcn: Some(636_666), tac: Some(13) });
         assert_eq!(serving_cell(&cells[..2], Some(CellTech::Lte)), CellIds::default());
     }
 
