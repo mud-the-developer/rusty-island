@@ -7,6 +7,7 @@ pub mod companion;
 pub mod config;
 pub mod control;
 pub mod dock;
+pub mod drawer;
 pub mod emoji;
 pub mod i18n;
 pub mod island;

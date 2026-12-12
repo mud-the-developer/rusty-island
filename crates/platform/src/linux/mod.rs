@@ -17,6 +17,7 @@ pub mod control;
 pub mod desk;
 pub mod desktop;
 pub mod dockpanel;
+pub mod drawer;
 pub mod fonts;
 pub mod icons;
 pub mod ime;
@@ -197,6 +198,7 @@ fn start(mut island: Island, demo: bool) -> Result<i32, String> {
         menu_ask: None,
         center: control::Center::default(),
         launcher: launcher::Launcher::default(),
+        drawer: drawer::Drawer::default(),
         prompt: prompt::Prompt::default(),
         keyboard: keyboard::Keyboard::new(&globals, &qh),
         pointer: None,
@@ -279,8 +281,9 @@ struct App {
     menu_ask: Option<MenuAsk>,
     /// W2: the control center.
     center: control::Center,
-    /// W4: the launcher, the password prompt, the keyboard.
+    /// The exclusive keyboard surfaces and their shared seat.
     launcher: launcher::Launcher,
+    drawer: drawer::Drawer,
     prompt: prompt::Prompt,
     keyboard: keyboard::Keyboard,
     pointer: Option<Pointer>,
@@ -314,6 +317,7 @@ enum On {
     Control,
     /// W4's surfaces.
     Launcher,
+    Drawer,
     Prompt,
 }
 
@@ -485,6 +489,7 @@ impl App {
             }
             DeskMsg::Control(Control::Clear) => self.event(AppEvent::ClearNotes),
             DeskMsg::Control(Control::Launcher) => self.toggle_launcher(),
+            DeskMsg::Control(Control::Apps) => self.toggle_drawer(),
             DeskMsg::Control(Control::Osd(kind)) => self.osd(kind),
             DeskMsg::TrayMenu(key, items) => self.open_menu(key, items),
             DeskMsg::Activity(m) => self.activity_msg(m),
@@ -502,6 +507,7 @@ impl App {
             DeskMsg::Center(m) => self.center_msg(m),
             DeskMsg::Dock(m) => self.dock_msg(m),
             DeskMsg::Launcher(m) => self.launcher_msg(m),
+            DeskMsg::Drawer(m) => self.drawer_msg(m),
             DeskMsg::Password { ssid, psk } => self.wifi_password(ssid, psk),
             DeskMsg::Inject(n) => self.ctl.inject_note(n),
             // asked at a scale the dock has left: its reply may land after the one at the current scale
@@ -626,6 +632,7 @@ impl App {
         self.menu_ask = None;
         self.close_center();
         self.close_launcher();
+        self.close_drawer();
         self.close_prompt();
         self.surface = None;
         self.sync_cell_view();
@@ -653,6 +660,8 @@ impl App {
             Some(On::Control)
         } else if self.launcher.find(&pick) {
             Some(On::Launcher)
+        } else if self.drawer.find(&pick) {
+            Some(On::Drawer)
         } else if self.prompt.find(&pick) {
             Some(On::Prompt)
         } else {
@@ -669,6 +678,7 @@ impl App {
             On::Popup => self.rescale_popup(scale120),
             On::Control => self.rescale_center(scale120),
             On::Launcher => self.rescale_launcher(scale120),
+            On::Drawer => self.rescale_drawer(scale120),
             On::Prompt => self.rescale_prompt(scale120),
         }
     }
@@ -864,6 +874,7 @@ impl LayerShellHandler for App {
             // the passing ones just close
             Some(On::Control) => self.close_center(),
             Some(On::Launcher) => self.close_launcher(),
+            Some(On::Drawer) => self.close_drawer(),
             Some(On::Prompt) => self.close_prompt(),
             Some(On::Popup) | None => {}
             // R1: any of the others made again means all of them, in order
@@ -889,6 +900,7 @@ impl LayerShellHandler for App {
             Some(On::Dock) => self.dock_configured(),
             Some(On::Control) => self.center_configured(layer, config),
             Some(On::Launcher) => self.launcher_configured(layer, config),
+            Some(On::Drawer) => self.drawer_configured(config),
             Some(On::Prompt) => self.prompt_configured(layer, config),
             Some(On::Popup) | None => {}
         }
@@ -918,7 +930,6 @@ impl SeatHandler for App {
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
-        // W4: the launcher's and the prompt's keyboard
         if capability == Capability::Keyboard {
             self.keyboard_seat(qh, &seat);
         }
@@ -944,6 +955,7 @@ impl SeatHandler for App {
             p.wl.release();
             self.motion(None);
             self.dock_unhover();
+            self.drawer_unhover();
             self.popup_unhover();
         }
     }
@@ -980,6 +992,7 @@ impl PointerHandler for App {
                 On::Popup => self.popup_pointer(e),
                 On::Control => self.center_pointer(e),
                 On::Launcher => self.launcher_pointer(e),
+                On::Drawer => self.drawer_pointer(e),
                 On::Prompt => self.prompt_pointer(e),
             }
         }

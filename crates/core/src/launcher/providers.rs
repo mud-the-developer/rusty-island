@@ -2,7 +2,7 @@
 //! what the backend read into scored entries ([`super::Scored`]): the match ([`rank`]) plus the history's boost.
 
 use super::{
-    Action, App, Clip, Command, Entry, History, Kind, Scored,
+    Action, App, Clip, Command, Entry, History, Kind, Scored, app_key,
     calc::{self, CalcError},
     rank,
 };
@@ -50,15 +50,21 @@ pub fn calc(q: &str, lang: Lang) -> Option<Entry> {
 pub fn apps(q: &str, apps: &[App], history: &History) -> Vec<Scored> {
     apps.iter()
         .filter_map(|a| {
-            let e = entry(Kind::App, &a.name, &a.generic, Action::Launch(a.id.clone()));
-            if q.is_empty() {
-                let b = e.key().map_or(0, |k| history.boost(&k));
-                return (b > 0).then_some((b, e));
-            }
-            let fields = [a.name.as_str(), a.generic.as_str(), a.exec.as_str()].into_iter().chain(a.keywords.split(';')).filter(|f| !f.is_empty());
-            rank::best(q, fields).map(|s| boosted(s, e, history))
+            let score = app_score(q, a, history)?;
+            Some((score, entry(Kind::App, &a.name, &a.generic, Action::Launch(a.id.clone()))))
         })
         .collect()
+}
+
+/// The app's match plus the history boost, shared by the launcher and the drawer.
+#[must_use]
+pub fn app_score(q: &str, app: &App, history: &History) -> Option<u32> {
+    if q.is_empty() {
+        let boost = history.boost(&app_key(&app.id));
+        return (boost > 0).then_some(boost);
+    }
+    let fields = [app.name.as_str(), app.generic.as_str(), app.exec.as_str()].into_iter().chain(app.keywords.split(';')).filter(|f| !f.is_empty());
+    rank::best(q, fields).map(|s| s + history.boost(&app_key(&app.id)))
 }
 
 struct Cmd {

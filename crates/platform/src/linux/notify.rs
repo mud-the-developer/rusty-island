@@ -54,14 +54,14 @@ fn owner_on(conn: &Connection, name: &str) -> zbus::Result<Option<String>> {
     }))
 }
 
-/// Asks the running island to dismiss the newest notification, clear them all, toggle the launcher or show an OSD
-/// (`rusty-island dismiss` / `clear` / `launcher` / `osd`).
+/// Sends the command-line control request to the running shell, rather than starting another instance.
 pub fn control(c: Control) -> Result<(), String> {
     let conn = Connection::session().map_err(|e| e.to_string())?;
     let reply = match c {
         Control::Dismiss => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Dismiss", &()),
         Control::Clear => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Clear", &()),
         Control::Launcher => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Launcher", &()),
+        Control::Apps => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Apps", &()),
         Control::Osd(kind) => conn.call_method(Some(CONTROL), CONTROL_PATH, Some(CONTROL), "Osd", &(kind.name(),)),
     };
     match reply {
@@ -278,7 +278,7 @@ impl Notifications {
     async fn activation_token(emitter: &SignalEmitter<'_>, id: u32, activation_token: &str) -> zbus::Result<()>;
 }
 
-/// `dev.mud.RustyIsland`: `rusty-island dismiss` / `clear`, run by the main thread through the reducer.
+/// `dev.mud.RustyIsland`: shell controls carried out by the main thread.
 struct Island {
     tx: Sender<DeskMsg>,
 }
@@ -298,6 +298,11 @@ impl Island {
     /// Opens or closes the launcher (`rusty-island launcher`, the niri bind).
     fn launcher(&self) {
         let _ = self.tx.send(DeskMsg::Control(Control::Launcher));
+    }
+
+    /// Opens or closes the app drawer (`rusty-island apps`).
+    fn apps(&self) {
+        let _ = self.tx.send(DeskMsg::Control(Control::Apps));
     }
 
     /// Shows the OSD of `kind` ("volume" or "brightness") with the level read again (`rusty-island osd`).
@@ -432,6 +437,14 @@ static IMAGE: std::sync::LazyLock<Signature> = std::sync::LazyLock::new(|| <(i32
 mod tests {
     use super::*;
     use zbus::zvariant::{self, Value, serialized::Context, to_bytes};
+
+    #[test]
+    fn apps_control_dispatches_the_drawer_toggle_to_the_main_thread() {
+        let (tx, rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let interface = Island { tx };
+        interface.apps();
+        assert!(matches!(rx.try_recv(), Ok(DeskMsg::Control(Control::Apps))));
+    }
 
     /// `hints` sent through D-Bus wire encoding and read back as the server reads them.
     fn wire(hints: HashMap<&str, Value>) -> HashMap<String, Hint> {

@@ -1,9 +1,5 @@
-//! The keyboard (milestone 4, W4 owns this file): sctk's `KeyboardHandler` with xkbcommon and key repeat on the
-//! main loop, and `zwp_text_input_v3` (wayland-protocols `unstable`) for Korean typing in the launcher through
-//! fcitx5, with the preedit shown. Key events go to the launcher or the password prompt, whichever has focus; nothing
-//! else of ours ever takes keyboard focus. The prompt never enables text input (V9): it reads raw xkb keysyms.
-//!
-//! Frozen hooks (called from `mod.rs`): [`Keyboard::new`], [`App::keyboard_seat`], [`App::keyboard_gone`].
+//! Owns the seat's xkbcommon keyboard, repeat, and Wayland text input. Raw keys go to the exclusive surface with
+//! keyboard focus; the launcher and drawer accept IME composition, while the Wi-Fi prompt only reads raw keys.
 
 use super::App;
 use smithay_client_toolkit::{
@@ -32,21 +28,24 @@ pub(super) struct Keyboard {
     text: Option<TextInput>,
 }
 
-/// The seat's text input: enabled while the launcher has focus; what the input method sent waits for `done`.
+/// Pending IME events belong to the focused search surface and apply together on `done`.
 struct TextInput {
     ti: ZwpTextInputV3,
-    enabled: bool,
+    surface: Option<WlSurface>,
+    caret: Option<(i32, i32, i32, i32)>,
     preedit: Option<String>,
     commit: Option<String>,
 }
 
-/// What a key does in the launcher or the prompt.
+/// What a key does on an exclusive keyboard surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Key {
     Close,
     Enter,
     Up,
     Down,
+    Left,
+    Right,
     PageUp,
     PageDown,
     First,
@@ -67,6 +66,8 @@ pub(super) fn action(sym: Keysym, utf8: Option<&str>, mods: Modifiers) -> Option
         Keysym::Return | Keysym::KP_Enter => Key::Enter,
         Keysym::Up | Keysym::KP_Up => Key::Up,
         Keysym::Down | Keysym::KP_Down => Key::Down,
+        Keysym::Left | Keysym::KP_Left => Key::Left,
+        Keysym::Right | Keysym::KP_Right => Key::Right,
         Keysym::Page_Up | Keysym::KP_Page_Up => Key::PageUp,
         Keysym::Page_Down | Keysym::KP_Page_Down => Key::PageDown,
         Keysym::Home | Keysym::KP_Home => Key::First,
@@ -98,21 +99,25 @@ impl Keyboard {
         Self { manager: globals.bind(qh, 1..=1, Own).ok(), ..Self::default() }
     }
 
-    /// Stops text input (the launcher closes): the input method drops its preedit.
+    /// Stops text input when its search surface closes or loses focus.
     pub(super) fn text_off(&mut self) {
-        if let Some(t) = self.text.as_mut().filter(|t| t.enabled) {
+        if let Some(t) = self.text.as_mut()
+            && t.surface.take().is_some()
+        {
             t.ti.disable();
             t.ti.commit();
-            t.enabled = false;
+            t.caret = None;
             t.preedit = None;
             t.commit = None;
         }
     }
 
     /// Tells the input method where the caret is (surface-local logical px), for its candidate window.
-    pub(super) fn caret(&self, (x, y, w, h): (i32, i32, i32, i32)) {
-        if let Some(t) = self.text.as_ref().filter(|t| t.enabled) {
+    pub(super) fn caret(&mut self, rect: (i32, i32, i32, i32)) {
+        if let Some(t) = self.text.as_mut().filter(|t| t.surface.is_some() && t.caret != Some(rect)) {
+            let (x, y, w, h) = rect;
             t.ti.set_cursor_rectangle(x, y, w, h);
+            t.caret = Some(rect);
             t.ti.commit();
         }
     }
@@ -129,8 +134,13 @@ impl App {
             Ok(wl) => {
                 self.keyboard.wl = Some(wl);
                 self.keyboard.seat = Some(seat.clone());
-                self.keyboard.text =
-                    self.keyboard.manager.as_ref().map(|m| TextInput { ti: m.get_text_input(seat, qh, Own), enabled: false, preedit: None, commit: None });
+                self.keyboard.text = self.keyboard.manager.as_ref().map(|m| TextInput {
+                    ti: m.get_text_input(seat, qh, Own),
+                    surface: None,
+                    caret: None,
+                    preedit: None,
+                    commit: None,
+                });
             }
             Err(e) => eprintln!("rusty-island: no keyboard: {e}"),
         }
@@ -151,16 +161,20 @@ impl App {
         }
         self.keyboard.seat = None;
         self.keyboard.focus = None;
+        self.close_launcher();
+        self.close_drawer();
     }
 
-    /// A key was pressed or repeats: to the prompt or the launcher, whichever has focus.
+    /// A key was pressed or repeats: only the surface with keyboard focus sees it.
     fn key(&mut self, e: &KeyEvent) {
         let Some(k) = action(e.keysym, e.utf8.as_deref(), self.keyboard.mods) else { return };
         let Some(focus) = self.keyboard.focus.clone() else { return };
         if self.prompt.find(&|s| s.is(&focus)) {
             self.prompt_key(k);
-        } else if self.launcher.find(&|s| s.is(&focus)) {
+        } else if self.launcher.focused(&focus) {
             self.launcher_key(k);
+        } else if self.drawer.focused(&focus) {
+            self.drawer_key(k);
         }
     }
 
@@ -169,31 +183,41 @@ impl App {
         let Some(t) = self.keyboard.text.as_mut() else { return };
         match e {
             zwp_text_input_v3::Event::Enter { surface } => {
-                // the launcher only: the password prompt takes raw keys (V9)
-                if self.launcher.find(&|s| s.is(&surface)) {
+                let drawer = self.drawer.focused(&surface);
+                // The password prompt takes raw keys only.
+                if drawer || self.launcher.focused(&surface) {
+                    t.surface = Some(surface);
+                    t.caret = None;
+                    t.preedit = None;
+                    t.commit = None;
                     t.ti.enable();
                     t.ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
                     t.ti.commit();
-                    t.enabled = true;
-                    self.launcher_caret();
+                    if drawer {
+                        self.drawer_caret();
+                    } else {
+                        self.launcher_caret();
+                    }
                 }
             }
-            zwp_text_input_v3::Event::Leave { .. } => {
-                if t.enabled {
-                    t.ti.disable();
-                    t.ti.commit();
-                    t.enabled = false;
+            zwp_text_input_v3::Event::Leave { surface } if t.surface.as_ref() == Some(&surface) => {
+                self.keyboard.text_off();
+                if self.drawer.focused(&surface) {
+                    self.drawer_text(None, "");
+                } else if self.launcher.focused(&surface) {
+                    self.launcher_text(None, "");
                 }
-                t.preedit = None;
-                t.commit = None;
-                self.launcher_text(None, "");
             }
-            zwp_text_input_v3::Event::PreeditString { text, .. } => t.preedit = text,
-            zwp_text_input_v3::Event::CommitString { text } => t.commit = text,
+            zwp_text_input_v3::Event::PreeditString { text, .. } if t.surface.is_some() => t.preedit = text,
+            zwp_text_input_v3::Event::CommitString { text } if t.surface.is_some() => t.commit = text,
             zwp_text_input_v3::Event::Done { .. } => {
                 let (commit, preedit) = (t.commit.take(), t.preedit.take().unwrap_or_default());
-                if t.enabled {
-                    self.launcher_text(commit.as_deref(), &preedit);
+                if let Some(surface) = &t.surface {
+                    if self.drawer.focused(surface) {
+                        self.drawer_text(commit.as_deref(), &preedit);
+                    } else if self.launcher.focused(surface) {
+                        self.launcher_text(commit.as_deref(), &preedit);
+                    }
                 }
             }
             // no surrounding text is sent, so there is none to delete
@@ -211,9 +235,11 @@ impl KeyboardHandler for App {
         if self.keyboard.focus.as_ref() == Some(surface) {
             self.keyboard.focus = None;
         }
-        // the launcher closes when it loses focus; the prompt waits for an answer
-        if self.launcher.find(&|s| s.is(surface)) {
+        // Search surfaces close on focus loss; the password prompt waits for an answer.
+        if self.launcher.focused(surface) {
             self.close_launcher();
+        } else if self.drawer.focused(surface) {
+            self.close_drawer();
         }
     }
 
@@ -262,6 +288,12 @@ mod tests {
         assert_eq!(action(Keysym::KP_Enter, Some("\r"), none), Some(Key::Enter));
         assert_eq!(action(Keysym::Up, None, none), Some(Key::Up));
         assert_eq!(action(Keysym::Down, None, none), Some(Key::Down));
+        assert_eq!(action(Keysym::Left, None, none), Some(Key::Left));
+        assert_eq!(action(Keysym::KP_Right, None, none), Some(Key::Right));
+        assert_eq!(action(Keysym::Home, None, none), Some(Key::First));
+        assert_eq!(action(Keysym::End, None, none), Some(Key::Last));
+        assert_eq!(action(Keysym::Page_Up, None, none), Some(Key::PageUp));
+        assert_eq!(action(Keysym::Page_Down, None, none), Some(Key::PageDown));
         assert_eq!(action(Keysym::n, Some("\u{e}"), ctrl), Some(Key::Down));
         assert_eq!(action(Keysym::p, Some("\u{10}"), ctrl), Some(Key::Up));
         assert_eq!(action(Keysym::Tab, Some("\t"), none), Some(Key::NextSection));

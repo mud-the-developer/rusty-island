@@ -1,10 +1,12 @@
-//! `.desktop` files: an app id or desktop-entry name to the name people call the app, its icon and its command line.
+//! XDG desktop files: one catalogue and resolver for the launcher and drawer, and app names, icons and launch
+//! commands for the dock. Desktop IDs flatten paths under `applications/`; user overrides win before parsing.
 
 use super::{desk::DeskMsg, icons};
-use island_core::dock::AppLook;
+use island_core::{dock::AppLook, i18n::Lang, launcher};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -32,19 +34,63 @@ pub fn data_dirs() -> Vec<PathBuf> {
     home.into_iter().chain(dirs.split(':').filter(|d| d.starts_with('/')).map(PathBuf::from)).collect()
 }
 
+/// Installed applications visible to the launcher and drawer, before sorting for display.
+pub(super) fn apps(lang: Lang) -> Vec<launcher::App> {
+    let locale = match lang {
+        Lang::Ko => "ko_KR".to_string(),
+        Lang::En => ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty())).unwrap_or_default(),
+    };
+    let env = launcher::desktop::Env::new(&locale, &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default());
+    discover(&data_dirs(), &env)
+}
+
+fn discover(dirs: &[PathBuf], env: &launcher::desktop::Env) -> Vec<launcher::App> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for apps in dirs.iter().map(|d| d.join("applications")) {
+        for path in desktop_files(&apps) {
+            let Some(id) = desktop_id(&apps, &path) else { continue };
+            if seen.insert(id.clone())
+                && let Some(text) = read_small(&path)
+                && let Some(app) = launcher::desktop::parse(&id, &text, env, &installed)
+            {
+                out.push(app);
+            }
+        }
+    }
+    out
+}
+
+/// A small text file shared by the launcher readers. Don't parse a truncated entry.
+pub(super) fn read_small(path: &Path) -> Option<String> {
+    const MAX_FILE: u64 = 1 << 20;
+    let f = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    f.take(MAX_FILE + 1).read_to_string(&mut text).ok()?;
+    (text.len() <= MAX_FILE as usize).then_some(text)
+}
+
+/// Whether `program` (a path, or a name on `$PATH`) is an installed file.
+fn installed(program: &str) -> bool {
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+}
+
 /// The `.desktop` entry of `id` ("firefox", "org.gnome.Nautilus"; with or without `.desktop`), cached.
 #[must_use]
 pub fn entry(id: &str) -> Option<Arc<Entry>> {
     static CACHE: Mutex<Option<HashMap<String, Option<Arc<Entry>>>>> = Mutex::new(None);
     let id = id.trim().trim_end_matches(".desktop");
-    // a desktop id is a file name (NAME_MAX), and the cache keeps it
+    // Keep the presentation cache keyed by plausible window IDs.
     if id.is_empty() || id.len() > 255 || id.contains('/') {
         return None;
     }
     if let Some(hit) = CACHE.lock().ok()?.as_ref().and_then(|c| c.get(id).cloned()) {
         return hit;
     }
-    let found = find(&data_dirs(), id).and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Arc::new(parse(&t)));
+    let found = find(&data_dirs(), id).and_then(|p| read_small(&p)).map(|t| Arc::new(parse(&t)));
     let mut cache = CACHE.lock().ok()?;
     let cache = cache.get_or_insert_with(HashMap::new);
     // a few dozen apps at most; a full cache starts over rather than growing
@@ -65,7 +111,13 @@ pub fn name(id: &str) -> String {
 /// removed; None when there is no entry, no `Exec=` or one the spec calls invalid. For niri's `Spawn`.
 #[must_use]
 pub fn exec_argv(id: &str) -> Option<Vec<String>> {
-    split_exec(entry(id)?.exec.as_deref()?)
+    exec_in(&data_dirs(), id)
+}
+
+fn exec_in(dirs: &[PathBuf], id: &str) -> Option<Vec<String>> {
+    // Use the current files, not the dock's cached names or the catalogue's search-only program.
+    let path = find(dirs, id).or_else(|| id.strip_suffix(".desktop").and_then(|id| find(dirs, id)))?;
+    split_exec(parse(&read_small(&path)?).exec.as_deref()?)
 }
 
 /// Resolves each of `app_ids` to its [`AppLook`] (`Name=`, `Icon=` through the icon theme at `px`, PNG or SVG) on a
@@ -171,20 +223,55 @@ fn split_exec(value: &str) -> Option<Vec<String>> {
     (!args.is_empty()).then_some(args)
 }
 
-/// `<dir>/applications/<id>.desktop` in the first of `dirs` that has it, the file name compared without case.
+/// Relative `a/b.desktop` is desktop ID `a-b` (internally we omit the `.desktop` suffix).
+fn desktop_id(root: &Path, path: &Path) -> Option<String> {
+    Some(path.strip_prefix(root).ok()?.to_str()?.strip_suffix(".desktop")?.replace('/', "-"))
+}
+
+/// The files under one `applications/` directory. Follow symlinked files but not directory links (which can
+/// lead outside this tree or cycle). Flat files win same-directory ID collisions; otherwise use path order.
+fn desktop_files(root: &Path) -> Vec<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|x| x == "desktop") && (kind.is_file() || kind.is_symlink() && path.is_file()) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort_by(|a, b| (a.parent() != Some(root), a).cmp(&(b.parent() != Some(root), b)));
+    files
+}
+
+/// Resolves an exact XDG desktop ID first; window app IDs also get a case-insensitive fallback.
 fn find(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
     let file = format!("{id}.desktop");
-    dirs.iter().map(|d| d.join("applications")).find_map(|apps| {
+    let mut fallback = None;
+    for apps in dirs.iter().map(|d| d.join("applications")) {
         let exact = apps.join(&file);
         if exact.is_file() {
             return Some(exact);
         }
-        std::fs::read_dir(&apps).ok()?.flatten().map(|e| e.path()).find(|p| same_name(p, &file))
-    })
-}
-
-fn same_name(p: &Path, file: &str) -> bool {
-    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(file))
+        for path in desktop_files(&apps) {
+            let Some(found) = desktop_id(&apps, &path) else { continue };
+            if found == id {
+                return Some(path);
+            }
+            if fallback.is_none() && found.eq_ignore_ascii_case(id) {
+                fallback = Some(path);
+            }
+        }
+    }
+    fallback
 }
 
 /// `Name=`, `Icon=` and `Exec=` of a `.desktop` file's `[Desktop Entry]` group.
@@ -271,6 +358,36 @@ mod tests {
         assert_eq!(find(&dirs, "org.gnome.nautilus"), Some(b.join("applications/org.Gnome.Nautilus.desktop")));
         assert_eq!(find(&dirs, "kitty"), Some(a.join("applications/kitty.desktop")));
         assert_eq!(find(&dirs, "nothing"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nested_apps_resolve_the_same_override_and_full_exec_for_launch() {
+        let root = std::env::temp_dir().join(format!("ri-desktop-nested-{}", std::process::id()));
+        let (user, system) = (root.join("user"), root.join("system"));
+        let write = |dir: &Path, file: &str, body: &str| {
+            let path = dir.join("applications").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("[Desktop Entry]\nType=Application\n{body}")).unwrap();
+        };
+        write(&user, "waydroid/store/org.fdroid.fdroid.desktop", "Name=F-Droid\nExec=waydroid app launch org.fdroid.fdroid\n");
+        write(&system, "waydroid-store-org.fdroid.fdroid.desktop", "Name=Wrong override\nExec=other\n");
+        write(&user, "waydroid-hidden.desktop", "Hidden=true\n");
+        write(&system, "waydroid/hidden.desktop", "Name=Hidden\nExec=should-not-show\n");
+        write(&user, "waydroid/nodisplay.desktop", "NoDisplay=true\n");
+        write(&system, "waydroid-nodisplay.desktop", "Name=NoDisplay\nExec=should-not-show\n");
+        write(&system, "Vendor/Other.desktop", "Name=Other\nExec=other --flag\n");
+        let dirs = [user, system];
+        let mut apps = discover(&dirs, &launcher::desktop::Env::default());
+        apps.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            apps.iter().map(|a| (a.id.as_str(), a.name.as_str())).collect::<Vec<_>>(),
+            [("waydroid-store-org.fdroid.fdroid", "F-Droid"), ("Vendor-Other", "Other"),]
+        );
+        assert_eq!(exec_in(&dirs, &apps[0].id).unwrap(), ["waydroid", "app", "launch", "org.fdroid.fdroid"]);
+        assert_eq!(exec_in(&dirs, &apps[1].id).unwrap(), ["other", "--flag"]);
+        assert_eq!(exec_in(&dirs, "waydroid-hidden"), None);
+        assert_eq!(exec_in(&dirs, "waydroid-nodisplay"), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

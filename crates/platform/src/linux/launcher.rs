@@ -15,6 +15,7 @@
 use super::{
     App, Wheel,
     desk::DeskMsg,
+    desktop::{apps, read_small},
     keyboard::Key,
     panels::{pixmap, scale_of},
     scale::{Map, Scale120},
@@ -23,7 +24,7 @@ use super::{
 use island_core::{
     Icon,
     i18n::Lang,
-    launcher::{self, Action, Clip, Entry, History, Sources, desktop},
+    launcher::{self, Action, Clip, Entry, History, Sources},
 };
 use island_draw::{FontSpec, LauncherDrawn, LauncherView, Pixmap, clear_emoji_cache, draw_launcher, launcher_size};
 use smithay_client_toolkit::{
@@ -37,15 +38,13 @@ use smithay_client_toolkit::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 /// How many `cliphist list` rows are read.
 const CLIPS: usize = 200;
-/// Larger `.desktop` and ssh config files are not read.
-const MAX_FILE: u64 = 1 << 20;
 /// Rows moved by Page Up / Page Down.
 const PAGE: usize = 6;
 
@@ -106,6 +105,11 @@ impl Launcher {
     pub(super) fn find(&self, pick: &dyn Fn(&Surface) -> bool) -> bool {
         self.open.as_ref().is_some_and(|o| pick(&o.s) || o.backdrop.as_ref().is_some_and(|b| pick(&b.s)))
     }
+
+    /// Whether the launcher panel (not its backdrop) owns the supplied keyboard or text-input focus.
+    pub(super) fn focused(&self, surface: &wayland_client::protocol::wl_surface::WlSurface) -> bool {
+        self.open.as_ref().is_some_and(|o| o.s.is(surface))
+    }
 }
 
 /// NotoColorEmoji for `Fonts::set_emoji` (the text renderer's colour emoji fallback), when installed: fontconfig's
@@ -143,6 +147,7 @@ impl App {
         let Some(output) = self.output.clone() else { return };
         // one keyboard surface at a time: a pending password prompt is cancelled
         self.close_prompt();
+        self.close_drawer();
         self.close_popup();
         let info = self.outputs.info(&output);
         let scale120 = self.surface.as_ref().map_or_else(|| 120 * info.as_ref().map_or(1, |i| i.scale_factor.max(1)) as u32, |l| l.s.scale120);
@@ -177,7 +182,7 @@ impl App {
         layer.set_size(map.logical.0, map.logical.1);
         layer.commit();
         self.launcher.generation += 1;
-        let history = std::fs::read_to_string(history_path()).map(|t| History::parse(&t)).unwrap_or_default();
+        let history = read_history();
         let mut open = Box::new(Open {
             layer,
             s,
@@ -307,6 +312,7 @@ impl App {
             Key::PageDown => return self.move_selection(PAGE as isize),
             Key::First => return self.move_selection(isize::MIN / 2),
             Key::Last => return self.move_selection(isize::MAX / 2),
+            Key::Left | Key::Right => return,
             Key::NextSection | Key::PrevSection => {
                 if let Some(i) = section_step(&o.entries, o.selected, k == Key::NextSection) {
                     o.selected = i;
@@ -349,7 +355,7 @@ impl App {
     }
 
     /// Tells the input method where the caret is.
-    pub(super) fn launcher_caret(&self) {
+    pub(super) fn launcher_caret(&mut self) {
         if let Some(o) = self.launcher.open.as_ref().filter(|o| o.s.configured) {
             self.keyboard.caret(o.s.map.region(o.drawn.caret));
         }
@@ -416,6 +422,7 @@ impl App {
             o.asked.extend(want.iter().map(|w| w.0.clone()));
             read_icons(self.launcher.generation, px, want, self.ctl.sender());
         }
+        self.launcher_caret();
     }
 
     /// Enter on the selected row: remember it, close, and carry it out.
@@ -470,8 +477,12 @@ fn history_path() -> PathBuf {
     state.join("rusty-island/launcher.json")
 }
 
+pub(super) fn read_history() -> History {
+    std::fs::read_to_string(history_path()).map(|t| History::parse(&t)).unwrap_or_default()
+}
+
 /// Writes the history (a temporary file renamed over the old one).
-fn save_history(h: &History) {
+pub(super) fn save_history(h: &History) {
     let path = history_path();
     let tmp = path.with_extension("json.tmp");
     let written =
@@ -490,13 +501,10 @@ fn short(name: &str, f: impl FnOnce() + Send + 'static) {
 /// Reads the apps, the SSH hosts and the clipboard rows on a short thread, each sent as it is ready.
 fn read_sources(generation: u64, lang: Lang, tx: Sender<DeskMsg>) {
     short("launcher-read", move || {
-        let locale = match lang {
-            Lang::Ko => "ko_KR".to_string(),
-            Lang::En => ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty())).unwrap_or_default(),
-        };
-        let env = desktop::Env::new(&locale, &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default());
+        let mut apps = apps(lang);
+        apps.sort_by_cached_key(|a| a.name.to_lowercase());
         let send = |m| tx.send(DeskMsg::Launcher(m)).is_ok();
-        if !send(LauncherMsg::Apps(generation, apps(&env))) || !send(LauncherMsg::Hosts(generation, ssh_hosts())) {
+        if !send(LauncherMsg::Apps(generation, apps)) || !send(LauncherMsg::Hosts(generation, ssh_hosts())) {
             return;
         }
         send(LauncherMsg::Clips(generation, clips()));
@@ -509,46 +517,6 @@ fn read_icons(generation: u64, px: u32, want: Vec<(String, String)>, tx: Sender<
         let icons = want.into_iter().map(|(id, name)| (id, super::icons::lookup(&name, px))).collect();
         let _ = tx.send(DeskMsg::Launcher(LauncherMsg::Icons(generation, px, icons)));
     });
-}
-
-/// The apps of the XDG data dirs' `applications/*.desktop` (a desktop id in an earlier dir hides later ones), by name.
-fn apps(env: &desktop::Env) -> Vec<launcher::App> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for dir in super::desktop::data_dirs() {
-        let Ok(rd) = std::fs::read_dir(dir.join("applications")) else { continue };
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "desktop")).collect();
-        files.sort();
-        for path in files {
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(text) = read_small(&path)
-                && let Some(app) = desktop::parse(&id, &text, env, &installed)
-            {
-                out.push(app);
-            }
-        }
-    }
-    out.sort_by_cached_key(|a| a.name.to_lowercase());
-    out
-}
-
-/// A file's text, unless it is large or unreadable.
-fn read_small(path: &Path) -> Option<String> {
-    let f = std::fs::File::open(path).ok()?;
-    let mut text = String::new();
-    f.take(MAX_FILE).read_to_string(&mut text).ok()?;
-    Some(text)
-}
-
-/// Whether `program` (a path, or a name on `$PATH`) is an installed file.
-fn installed(program: &str) -> bool {
-    if program.contains('/') {
-        return Path::new(program).is_file();
-    }
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
 /// The hosts of `~/.ssh/config` and what it includes.

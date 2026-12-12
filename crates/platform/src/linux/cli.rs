@@ -1,4 +1,4 @@
-//! The Linux subcommands: `install --user`, `uninstall --user`, `doctor`, `dismiss`, `clear`, `launcher`, `osd`.
+//! The Linux subcommands: `install --user`, `uninstall --user`, `doctor`, `dismiss`, `clear`, `launcher`, `apps`, `osd`.
 
 use super::{
     desk::{Control, OsdKind},
@@ -23,6 +23,7 @@ use zbus::zvariant::{OwnedValue, Value};
 pub const USAGE: &str = "usage: rusty-island [--demo]
        rusty-island dismiss | clear          close the newest notification / all of them
        rusty-island launcher                 open or close the launcher (bind it to Win+Space)
+       rusty-island apps                     open or close the app drawer (bind it to Win+A)
        rusty-island osd volume|brightness    show the level in the notch
        rusty-island install --user [--force] run at login (systemd) and be the notification server
        rusty-island uninstall --user         undo install
@@ -45,6 +46,8 @@ pub enum Command {
     Clear,
     /// Toggle the running island's launcher.
     Launcher,
+    /// Toggle the running island's app drawer.
+    Apps,
     /// Show the running island's OSD of this level.
     Osd(OsdKind),
     Install {
@@ -76,6 +79,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
         ["dismiss"] => Ok(Command::Dismiss),
         ["clear"] => Ok(Command::Clear),
         ["launcher"] => Ok(Command::Launcher),
+        ["apps"] => Ok(Command::Apps),
         ["osd", kind] => OsdKind::parse(kind).map(Command::Osd).ok_or_else(|| format!("no OSD {kind:?}: volume or brightness")),
         ["doctor"] => Ok(Command::Doctor),
         ["install", rest @ ..] => user(rest, true).map(|force| Command::Install { force }),
@@ -862,6 +866,8 @@ mod tests {
         assert_eq!(p(&["dismiss"]), Ok(Command::Dismiss));
         assert_eq!(p(&["clear"]), Ok(Command::Clear));
         assert_eq!(p(&["launcher"]), Ok(Command::Launcher));
+        assert_eq!(p(&["apps"]), Ok(Command::Apps));
+        assert!(p(&["apps", "now"]).is_err());
         assert_eq!(p(&["osd", "volume"]), Ok(Command::Osd(OsdKind::Volume)));
         assert_eq!(p(&["osd", "brightness"]), Ok(Command::Osd(OsdKind::Brightness)));
         assert!(p(&["osd", "mic"]).is_err());

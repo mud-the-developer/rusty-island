@@ -7,6 +7,7 @@ mod companion;
 mod control;
 mod dashboard;
 mod dock;
+mod drawer;
 mod emoji;
 mod island;
 mod launcher;
@@ -19,6 +20,7 @@ pub use dashboard::{DashHits, DashView, ago, dashboard_size, draw_dashboard};
 // milestone 4: the builders' own modules export everything they make pub (W2 control, W3 dock, W4 launcher)
 pub use control::*;
 pub use dock::*;
+pub use drawer::{DrawerPainter, DrawerView};
 pub use emoji::clear_emoji_cache;
 pub use island::{Accent, Drawn, IslandView, PLAYER, Rect, SHOULDER, draw_island, inside, open_height, shows_player, shrink};
 pub use launcher::*;
@@ -136,7 +138,7 @@ pub(crate) mod testkit {
 
     #[test]
     fn every_text_colour_has_seven_to_one_on_its_plate() {
-        for (fg, bg) in crate::bar::PAIRS.iter().chain(crate::dock::PAIRS).chain(crate::menu::PAIRS) {
+        for (fg, bg) in crate::bar::PAIRS.iter().chain(crate::dock::PAIRS).chain(crate::drawer::PAIRS).chain(crate::menu::PAIRS) {
             assert_eq!(bg.3, 255, "plates under text are solid: {bg:?}");
             let c = contrast(*fg, *bg);
             assert!(c >= 7.0, "{fg:?} on {bg:?}: {c:.2}:1");

@@ -22,7 +22,7 @@ use super::{
     scale::{Map, Scale120},
 };
 use island_core::dock::{self, DockAction, DockItem};
-use island_draw::{DockDrag, DockDrawn, DockLayout, DockSize, Pixmap, dock_icon, dock_size, dock_slot, draw_dock};
+use island_draw::{DockDrag, DockDrawn, DockHit, DockLayout, DockSize, Pixmap, dock_icon, dock_size, dock_slot, draw_dock};
 use serde_json::json;
 use smithay_client_toolkit::{
     seat::pointer::{BTN_LEFT, BTN_RIGHT, PointerEvent, PointerEventKind},
@@ -57,7 +57,7 @@ pub(super) struct Dock {
     pm: Option<Pixmap>,
     drawn: DockDrawn,
     /// The item under the pointer: its name above it.
-    hover: Option<usize>,
+    hover: Option<DockHit>,
     /// The pointer on the surface (buffer px) while it is over the dock, or held by a press on it.
     pointer: Option<(f32, f32)>,
     /// The x the magnification centres on: the pointer's, kept while the magnification settles after it left.
@@ -82,12 +82,10 @@ pub(super) struct Dock {
     asked_px: u32,
 }
 
-/// A left press on item `item` (whose app id it was) at (x, y), buffer px.
-struct Press {
-    item: usize,
-    app_id: String,
-    x: f32,
-    y: f32,
+/// A click requires release on the same tile. Only an app press can turn into a reorder.
+enum Press {
+    App { item: usize, app_id: String, x: f32, y: f32 },
+    Drawer,
 }
 
 impl Dock {
@@ -134,7 +132,8 @@ impl Dock {
 
     /// The icons' shifts while dragging `from` to the slot nearest `x`: the ones between make room where it lands.
     fn aim(&mut self, from: usize, x: f32, icon_px: f32) {
-        let to = dock::drop_at(&self.items, from, dock_slot(self.items.len(), icon_px, scale_of(self.s.scale120), x));
+        let Some(slot) = dock_slot(self.items.len(), icon_px, scale_of(self.s.scale120), x) else { return };
+        let to = dock::drop_at(&self.items, from, slot);
         for (j, s) in self.shift_to.iter_mut().enumerate() {
             *s = if from < to && j > from && j <= to {
                 -1.0
@@ -161,18 +160,10 @@ pub(super) fn close_window(id: u64) {
     super::niri::act("niri-close", json!({ "CloseWindow": { "id": id } }));
 }
 
-/// The dock's geometry for `n` items: a 1 × 1 transparent surface with no zone and no input when there are none
-/// (a layer surface cannot be empty).
-fn dock_geometry(n: usize, icon_px: f32, scale: f32) -> DockSize {
-    if n == 0 { DockSize { w: 1, h: 1, ..DockSize::default() } } else { dock_size(n, icon_px, scale) }
-}
-
 /// The dock's exclusive zone in logical px: from the surface's bottom edge (the buffer's padding included) to the
 /// plate's top.
 fn zone_logical(map: &Map, size: &DockSize) -> i32 {
-    if size.zone == 0 {
-        return 0;
-    }
+    // The fixed drawer tile reserves a zone even when there are no app items.
     let top = size.h.saturating_sub(size.zone) as f32;
     (f64::from(map.logical.1) - map.to_logical(0.0, top).1.floor()) as i32
 }
@@ -186,7 +177,7 @@ impl App {
     /// The dock's layer surface on `output`, sized for the items it has now.
     pub(super) fn open_dock(&mut self, output: &WlOutput, scale120: Scale120) {
         let items = self.desk.dock();
-        let size = dock_geometry(items.len(), self.island.config.dock.icon_px as f32, scale_of(scale120));
+        let size = dock_size(items.len(), self.island.config.dock.icon_px as f32, scale_of(scale120));
         let map = Map::new((size.w, size.h), scale120);
         let qh = &self.qh;
         let layer = self.layer_shell.create_layer_surface(qh, self.compositor.create_surface(qh), Layer::Top, Some("rusty-island-dock"), Some(output));
@@ -233,12 +224,13 @@ impl App {
         }
         let order_kept = items.len() == d.items.len() && items.iter().zip(&d.items).all(|(a, b)| a.app_id == b.app_id);
         if !order_kept {
+            d.press = None;
             d.drag = None;
             d.shift = vec![0.0; items.len()];
             d.shift_to = vec![0.0; items.len()];
         }
         d.items = items;
-        d.hover = d.hover.filter(|&i| i < d.items.len());
+        d.hover = d.hover.filter(|h| !matches!(h, DockHit::App(i) if *i >= d.items.len()));
         self.ask_looks();
         self.draw_dock();
     }
@@ -268,9 +260,11 @@ impl App {
     /// is over it or something animates, the commit asks for the next frame ([`App::dock_frame`]).
     pub(super) fn draw_dock(&mut self) {
         let icon_px = self.island.config.dock.icon_px as f32;
+        let lang = self.island.lang();
+        let drawer_open = self.drawer.is_open();
         let Some(d) = self.dock.as_mut().filter(|d| d.s.configured) else { return };
         let scale = scale_of(d.s.scale120);
-        let size = dock_geometry(d.items.len(), icon_px, scale);
+        let size = dock_size(d.items.len(), icon_px, scale);
         let map = Map::new((size.w, size.h), d.s.scale120);
         if d.s.fit(map) {
             d.layer.set_size(map.logical.0, map.logical.1);
@@ -282,24 +276,20 @@ impl App {
         }
         let moving = d.animating() || d.pointer.is_some();
         let Some(pm) = pixmap(&mut d.pm, size.w, size.h) else { return };
-        if d.items.is_empty() {
-            pm.fill(island_draw::Color::TRANSPARENT);
-            d.drawn = DockDrawn::default();
-        } else {
-            let layout = DockLayout {
-                icon_px,
-                scale,
-                hover: d.hover,
-                cursor: d.focus_x,
-                magnify: ease(d.amount),
-                shift: &d.shift,
-                drag: d.drag.zip(d.pointer).map(|(from, (x, _))| DockDrag { from, x }),
-                menu: d.menu.as_ref().and_then(|a| d.items.iter().position(|i| &i.app_id == a)),
-            };
-            d.drawn = draw_dock(pm, self.island.fonts_mut(), &d.items, &layout);
-        }
-        let input = (!d.items.is_empty()).then(|| map.region(d.drawn.input));
-        d.s.set_input(&self.compositor, input);
+        let layout = DockLayout {
+            icon_px,
+            scale,
+            hover: d.hover,
+            cursor: d.focus_x,
+            magnify: ease(d.amount),
+            shift: &d.shift,
+            drag: d.drag.zip(d.pointer).map(|(from, (x, _))| DockDrag { from, x }),
+            menu: d.menu.as_ref().and_then(|a| d.items.iter().position(|i| &i.app_id == a)),
+            drawer_open,
+            lang,
+        };
+        d.drawn = draw_dock(pm, self.island.fonts_mut(), &d.items, &layout);
+        d.s.set_input(&self.compositor, Some(map.region(d.drawn.input)));
         d.dirty = false;
         d.frame_at = moving.then(Instant::now);
         d.s.present(&mut self.pool, &self.qh, pm.data(), size.w as usize, moving);
@@ -419,10 +409,10 @@ impl App {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                 d.pointer = Some((x, y));
                 let start = scale_of(d.s.scale120) * DRAG_START;
-                if d.drag.is_none()
-                    && let Some(p) = d.press.as_ref().filter(|p| (x - p.x).hypot(y - p.y) > start)
+                if let Some(Press::App { item, x: px, y: py, .. }) = d.press.as_ref()
+                    && (x - px).hypot(y - py) > start
                 {
-                    d.drag = Some(p.item);
+                    d.drag = Some(*item);
                     d.press = None;
                 }
                 if let Some(from) = d.drag {
@@ -442,27 +432,36 @@ impl App {
                 self.dock_dirty();
             }
             PointerEventKind::Press { button: BTN_LEFT, .. } => {
-                d.press = d.drawn.at(x, y).and_then(|i| d.items.get(i).map(|item| Press { item: i, app_id: item.app_id.clone(), x, y }));
+                d.press = match d.drawn.at(x, y) {
+                    Some(DockHit::App(i)) => d.items.get(i).map(|item| Press::App { item: i, app_id: item.app_id.clone(), x, y }),
+                    Some(DockHit::Drawer) => Some(Press::Drawer),
+                    None => None,
+                };
             }
             PointerEventKind::Release { button: BTN_LEFT, .. } => {
                 let press = d.press.take();
                 if let Some(from) = d.drag {
                     self.dock_drop(from, x);
-                } else if let Some(p) = press
-                    && d.drawn.at(x, y) == Some(p.item)
-                    && let Some(item) = d.items.get(p.item).filter(|i| i.app_id == p.app_id)
-                {
-                    // R6: the app's most recent window, then the next of its windows on each click while it is focused
-                    match dock::click_target(item, self.desk.focused_window) {
-                        Some(id) => self.ctl.dock_focus(id),
-                        None => self.ctl.dock_launch(&item.app_id),
+                } else {
+                    match (press, d.drawn.at(x, y)) {
+                        (Some(Press::Drawer), Some(DockHit::Drawer)) => self.toggle_drawer(),
+                        (Some(Press::App { item: i, app_id, .. }), Some(DockHit::App(j))) if i == j => {
+                            if let Some(item) = d.items.get(i).filter(|i| i.app_id == app_id) {
+                                // R6: focus the app's most recent window, or cycle its windows when already focused.
+                                match dock::click_target(item, self.desk.focused_window) {
+                                    Some(id) => self.ctl.dock_focus(id),
+                                    None => self.ctl.dock_launch(&item.app_id),
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
             PointerEventKind::Press { button: BTN_RIGHT, serial, .. } => {
                 d.press = None;
                 if d.drag.is_none()
-                    && let Some(i) = d.drawn.at(x, y)
+                    && let Some(DockHit::App(i)) = d.drawn.at(x, y)
                 {
                     self.dock_menu(i, serial);
                 }
@@ -475,7 +474,7 @@ impl App {
     fn dock_drop(&mut self, from: usize, x: f32) {
         let icon_px = self.island.config.dock.icon_px as f32;
         let Some(d) = self.dock.as_mut() else { return };
-        let to = dock_slot(d.items.len(), icon_px, scale_of(d.s.scale120), x);
+        let Some(to) = dock_slot(d.items.len(), icon_px, scale_of(d.s.scale120), x) else { return };
         let pins = dock::reorder(&self.desk.pins, &d.items, from, to);
         let kept = dock::reorder(&self.desk.pins, &d.items, from, from);
         d.cancel_drag();

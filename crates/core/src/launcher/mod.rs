@@ -112,7 +112,7 @@ impl Entry {
     #[must_use]
     pub fn key(&self) -> Option<String> {
         match (&self.action, self.kind) {
-            (Action::Launch(id), _) => Some(format!("app:{id}")),
+            (Action::Launch(id), _) => Some(app_key(id)),
             (Action::Ssh(host), _) => Some(format!("ssh:{host}")),
             (Action::Command(c), _) => Some(format!("cmd:{}", c.id())),
             (Action::Copy(ch), Kind::Emoji) => Some(format!("emoji:{ch}")),
@@ -136,6 +136,12 @@ impl Entry {
             (Action::None, Lang::Ko) => "동작 없음",
         }
     }
+}
+
+/// The shared launcher and drawer history key for a desktop ID.
+#[must_use]
+pub fn app_key(id: &str) -> String {
+    format!("app:{id}")
 }
 
 /// What Enter on an entry does.

@@ -100,6 +100,7 @@ impl App {
         self.close_prompt();
         // one keyboard surface at a time
         self.close_launcher();
+        self.close_drawer();
         let Some(output) = self.output.clone() else {
             self.desk_msg(DeskMsg::Password { ssid, psk: None });
             return;

@@ -85,19 +85,33 @@ impl Fonts {
 
     /// Width of `s` in pixels.
     pub fn measure(&self, s: &str, px: f32, w: Weight) -> f32 {
-        self.advances(s, px, w).iter().map(|a| a.1).sum()
+        s.chars().map(|c| self.advance(c, px, w)).sum()
     }
 
-    fn advances(&self, s: &str, px: f32, w: Weight) -> Vec<(char, f32)> {
-        s.chars()
-            .map(|c| {
-                // W4: a character no face has may be a colour emoji
-                let adv = self
-                    .face_for(w, c)
-                    .map_or_else(|| self.emoji.advance(c, px).unwrap_or(0.0), |(i, g)| self.chain(w)[i].as_scaled(PxScale::from(px)).h_advance(g));
-                (c, adv)
-            })
-            .collect()
+    fn advance(&self, c: char, px: f32, w: Weight) -> f32 {
+        self.face_for(w, c).map_or_else(|| self.emoji.advance(c, px).unwrap_or(0.0), |(i, g)| self.chain(w)[i].as_scaled(PxScale::from(px)).h_advance(g))
+    }
+
+    /// Byte end of the longest prefix fitting `room`, at a UTF-8 boundary.
+    pub(crate) fn fitting_prefix(&self, s: &str, px: f32, w: Weight, mut room: f32) -> usize {
+        for (i, c) in s.char_indices() {
+            room -= self.advance(c, px, w);
+            if room < 0.0 {
+                return i;
+            }
+        }
+        s.len()
+    }
+
+    /// Byte start of the longest suffix fitting `room`, at a UTF-8 boundary.
+    pub(crate) fn fitting_suffix(&self, s: &str, px: f32, mut room: f32) -> usize {
+        for (i, c) in s.char_indices().rev() {
+            room -= self.advance(c, px, Weight::Regular);
+            if room < 0.0 {
+                return i + c.len_utf8();
+            }
+        }
+        0
     }
 
     /// The longest start of `s` that fits in `max` pixels, with "…" when it was cut.
@@ -106,16 +120,8 @@ impl Fonts {
             return s.to_string();
         }
         let ell = self.measure("…", px, w);
-        let mut used = 0.0;
-        let mut out = String::new();
-        for (c, a) in self.advances(s, px, w) {
-            if used + a + ell > max {
-                break;
-            }
-            used += a;
-            out.push(c);
-        }
-        out.trim_end().to_string() + "…"
+        let end = self.fitting_prefix(s, px, w, max - ell);
+        s[..end].trim_end().to_string() + "…"
     }
 
     /// Draws `s` with its baseline at `y`, starting at `x`. Returns the pen position after it.

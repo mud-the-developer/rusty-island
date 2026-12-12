@@ -30,7 +30,7 @@ pub enum DeskMsg {
     Media(Option<Media>),
     /// Notification `id` expires in `after_ms` from now; the main thread closes it then (reason [`Reason::Expired`]).
     Expire { id: u64, after_ms: u64 },
-    /// The control interface was called (`rusty-island dismiss` / `clear`).
+    /// The shell's command-line control interface was called.
     Control(Control),
     /// UPower's battery changed (None: no battery, or UPower absent). From `power.rs`.
     Power(Option<Battery>),
@@ -66,6 +66,8 @@ pub enum DeskMsg {
     Dock(super::dockpanel::DockMsg),
     /// W4's readers (apps, clipboard, SSH hosts, history): handled by `launcher.rs`.
     Launcher(super::launcher::LauncherMsg),
+    /// The installed apps and icons read for the drawer.
+    Drawer(super::drawer::DrawerMsg),
     /// The password prompt's answer for Wi-Fi network `ssid` (None: cancelled). Sent by `prompt.rs` (W4) for
     /// `App::ask_password`; handled by `control.rs` (W2).
     Password { ssid: String, psk: Option<super::prompt::Secret> },
@@ -141,7 +143,7 @@ pub struct Changed {
     pub control: bool,
 }
 
-/// What `rusty-island dismiss` / `clear` / `launcher` / `osd` ask for, through `dev.mud.RustyIsland`.
+/// What `rusty-island dismiss` / `clear` / `launcher` / `apps` / `osd` ask for, through `dev.mud.RustyIsland`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
     /// Close the newest notification (through the reducer).
@@ -150,6 +152,8 @@ pub enum Control {
     Clear,
     /// Open or close the launcher (the niri bind for Win+Space).
     Launcher,
+    /// Open or close the app drawer (the niri bind for Win+A).
+    Apps,
     /// Read the level again and show its OSD (the fallback when a change is not seen by itself).
     Osd(OsdKind),
 }
@@ -321,6 +325,7 @@ impl Desk {
             | DeskMsg::Center(_)
             | DeskMsg::Dock(_)
             | DeskMsg::Launcher(_)
+            | DeskMsg::Drawer(_)
             | DeskMsg::Password { .. }
             | DeskMsg::Inject(_) => Changed::default(),
         }

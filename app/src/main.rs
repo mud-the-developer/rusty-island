@@ -1,5 +1,5 @@
 //! `rusty-island`: the island daemon. Flags: `--demo` shows a made-up notification every few seconds. On Linux also
-//! `dismiss`, `clear`, `launcher`, `osd volume|brightness`, `install --user`, `uninstall --user` and `doctor`.
+//! `dismiss`, `clear`, `launcher`, `apps`, `osd volume|brightness`, `install --user`, `uninstall --user` and `doctor`.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -58,6 +58,7 @@ fn main() {
         Ok(cli::Command::Dismiss) => cli::control(Control::Dismiss),
         Ok(cli::Command::Clear) => cli::control(Control::Clear),
         Ok(cli::Command::Launcher) => cli::control(Control::Launcher),
+        Ok(cli::Command::Apps) => cli::control(Control::Apps),
         Ok(cli::Command::Osd(kind)) => cli::control(Control::Osd(kind)),
         Ok(cli::Command::Install { force }) => cli::install(force),
         Ok(cli::Command::Uninstall) => cli::uninstall(),

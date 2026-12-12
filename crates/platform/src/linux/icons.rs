@@ -51,6 +51,15 @@ pub fn from_image_data(d: &ImageData, max: u32) -> Option<Icon> {
 /// The picture named by `spec`: a path, a `file://` URI or an icon-theme name (PNG or SVG), at most `max` px. Cached.
 #[must_use]
 pub fn lookup(spec: &str, max: u32) -> Option<Icon> {
+    lookup_at(spec, max, true)
+}
+
+/// Looks up an icon for a caller that owns its cache and drops it when the view closes.
+pub(super) fn lookup_uncached(spec: &str, max: u32) -> Option<Icon> {
+    lookup_at(spec, max, false)
+}
+
+fn lookup_at(spec: &str, max: u32, cache: bool) -> Option<Icon> {
     let spec = spec.trim();
     if spec.is_empty() || spec.len() > MAX_SPEC {
         return None;
@@ -63,12 +72,14 @@ pub fn lookup(spec: &str, max: u32) -> Option<Icon> {
     };
     match path {
         // a file is known by its path, time and size: one written again is a new picture
-        Some(p) => {
+        Some(p) if cache => {
             let m = regular(&p)?;
             let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
             cached(&format!("{max}:{spec}:{mtime}:{}", m.len()), || load(&p, max))
         }
-        None => cached(&format!("{max}:{spec}"), || load(&theme(&super::desktop::data_dirs(), spec, max)?, max)),
+        Some(p) => load(&p, max),
+        None if cache => cached(&format!("{max}:{spec}"), || load(&theme(&super::desktop::data_dirs(), spec, max)?, max)),
+        None => load(&theme(&super::desktop::data_dirs(), spec, max)?, max),
     }
 }
 

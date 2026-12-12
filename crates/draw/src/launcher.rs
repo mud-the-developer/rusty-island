@@ -1,5 +1,5 @@
-//! The launcher's and the Wi-Fi password prompt's pixels (milestone 4, W4 owns this file). Everything pub here is
-//! exported from the crate root; only `linux/launcher.rs` and `linux/prompt.rs` call it.
+//! The launcher's and the Wi-Fi password prompt's pixels. The drawer shares the search field so the caret and
+//! the input method's preedit look and behave the same in both surfaces.
 //!
 //! The launcher is a Raycast-like panel: a search field (caret, the input method's preedit underlined), a list of
 //! rows grouped under section headers (app icons, colour emoji, command glyphs, a calculator card, kind badges, the
@@ -19,9 +19,9 @@ use island_core::{
 use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 /// The panel: graphite, solid (it sits over windows; its text keeps 7:1).
-const PANEL: Rgba = Rgba(30, 30, 33, 255);
+pub(crate) const PANEL: Rgba = Rgba(30, 30, 33, 255);
 /// The selected row.
-const SEL: Rgba = Rgba(54, 54, 59, 255);
+pub(crate) const SEL: Rgba = Rgba(54, 54, 59, 255);
 /// Secondary text on the panel and on the selected row.
 const SUB: Rgba = Rgba(170, 170, 178, 255);
 const SUB_SEL: Rgba = Rgba(204, 204, 210, 255);
@@ -168,35 +168,8 @@ pub fn draw_launcher(pm: &mut Pixmap, fonts: &mut Fonts, v: &LauncherView) -> La
 
     // the search field
     let search_h = px(SEARCH_H, s);
-    let cy = m + search_h / 2.0;
-    magnifier(pm, m + px(24.0, s), cy, s);
-    let qpx = QUERY_PX * s;
-    let tx = m + px(46.0, s);
-    let room = pw - px(46.0 + 20.0, s);
-    let base = baseline(cy, qpx);
-    let caret_x = if v.query.is_empty() && v.preedit.is_empty() {
-        let hint = if ko { "앱, 명령, 계산, 이모지 검색…" } else { "Search apps, commands, emoji, or calculate…" };
-        fonts.draw(pm, &fonts.fit(hint, qpx, Weight::Regular, room), tx + px(6.0, s), base, qpx, Weight::Regular, HINT);
-        tx
-    } else {
-        // the end stays in view: a long query loses its start
-        let full = format!("{}{}", v.query, v.preedit);
-        let shown_from = start_to_fit(fonts, &full, qpx, room);
-        let q_len = v.query.len();
-        let (q_part, pre_part) = if shown_from <= q_len { (&full[shown_from..q_len], v.preedit) } else { ("", &full[shown_from..]) };
-        let x = fonts.draw(pm, q_part, tx, base, qpx, Weight::Regular, TEXT);
-        let end = fonts.draw(pm, pre_part, x, base, qpx, Weight::Regular, TEXT);
-        if !pre_part.is_empty() {
-            fill_rect(pm, x, base + px(3.0, s), end - x, (1.5 * s).max(1.0), BLUE);
-        }
-        end
-    };
-    let caret_h = px(22.0, s);
-    let caret = (caret_x.round() + px(1.0, s), cy - caret_h / 2.0, (2.0 * s).round().max(1.0), caret_h);
-    if let Some(p) = rrect(caret.0, caret.1, caret.2, caret.3, caret.2 / 2.0) {
-        fill(pm, &p, BLUE);
-    }
-    drawn.caret = caret;
+    let hint = if ko { "앱, 명령, 계산, 이모지 검색…" } else { "Search apps, commands, emoji, or calculate…" };
+    drawn.caret = search_field(pm, fonts, (m, m, pw, search_h), s, v.query, v.preedit, hint);
     fill_rect(pm, m, m + search_h, pw, sw, LINE);
 
     // the list
@@ -270,6 +243,39 @@ pub fn draw_launcher(pm: &mut Pixmap, fonts: &mut Fonts, v: &LauncherView) -> La
         label_left(pm, fonts, if ko { "다음 섹션" } else { "Next Section" }, right - px(6.0, s), fcy, spx, SUB);
     }
     drawn
+}
+
+/// Draws the editable field contents over a panel and returns the caret for the IME.
+pub(crate) fn search_field(pm: &mut Pixmap, fonts: &mut Fonts, (x, y, w, h): Rect, s: f32, query: &str, preedit: &str, hint: &str) -> Rect {
+    let cy = y + h / 2.0;
+    let tx = x + px(46.0, s);
+    let room = w - px(46.0 + 20.0, s);
+    if room <= 0.0 {
+        return (x, y, 1.0, h);
+    }
+    magnifier(pm, x + px(24.0, s), cy, s);
+    let qpx = QUERY_PX * s;
+    let base = baseline(cy, qpx);
+    let caret_x = if query.is_empty() && preedit.is_empty() {
+        fonts.draw(pm, &fonts.fit(hint, qpx, Weight::Regular, room), tx + px(6.0, s), base, qpx, Weight::Regular, HINT);
+        tx
+    } else {
+        // Keep the end in view, including the underlined preedit.
+        let pre_start = fonts.fitting_suffix(preedit, qpx, room);
+        let q_start = if pre_start == 0 { fonts.fitting_suffix(query, qpx, room - fonts.measure(preedit, qpx, Weight::Regular)) } else { query.len() };
+        let x = fonts.draw(pm, &query[q_start..], tx, base, qpx, Weight::Regular, TEXT);
+        let end = fonts.draw(pm, &preedit[pre_start..], x, base, qpx, Weight::Regular, TEXT);
+        if end > x {
+            fill_rect(pm, x, base + px(3.0, s), end - x, (1.5 * s).max(1.0), BLUE);
+        }
+        end
+    };
+    let caret_h = px(22.0, s);
+    let caret = (caret_x.round() + px(1.0, s), cy - caret_h / 2.0, (2.0 * s).round().max(1.0), caret_h);
+    if let Some(p) = rrect(caret.0, caret.1, caret.2, caret.3, caret.2 / 2.0) {
+        fill(pm, &p, BLUE);
+    }
+    caret
 }
 
 /// One row: the lead (icon, emoji, glyph), the title with its subtitle after it, the kind's badge at the end.
@@ -566,18 +572,9 @@ fn label_left(pm: &mut Pixmap, fonts: &mut Fonts, text: &str, right: f32, cy: f3
 }
 
 #[allow(clippy::too_many_arguments)]
-fn centered(fonts: &mut Fonts, pm: &mut Pixmap, text: &str, cx: f32, cy: f32, tpx: f32, w: Weight, c: Rgba) {
+pub(crate) fn centered(fonts: &mut Fonts, pm: &mut Pixmap, text: &str, cx: f32, cy: f32, tpx: f32, w: Weight, c: Rgba) {
     let tw = fonts.measure(text, tpx, w);
     fonts.draw(pm, text, (cx - tw / 2.0).round(), baseline(cy, tpx), tpx, w, c);
-}
-
-/// The byte index from which `text` fits in `room` px (0 when all of it does), on a character boundary.
-fn start_to_fit(fonts: &Fonts, text: &str, tpx: f32, room: f32) -> usize {
-    let mut start = 0;
-    while start < text.len() && fonts.measure(&text[start..], tpx, Weight::Regular) > room {
-        start += text[start..].chars().next().map_or(1, char::len_utf8);
-    }
-    start
 }
 
 /// A soft shadow under the panel: rounded rects growing outwards, fainter as they go, a little lower than it.
