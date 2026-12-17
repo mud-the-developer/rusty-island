@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn the_agent_list_reads_titles_status_and_pending_permissions() {
         let m = r#"{"type":"session","message":{"type":"fetch_agents_response","payload":{"requestId":"r1","entries":[
-            {"agent":{"id":"a1","title":null,"cwd":"/home/mud/repo/rusty-island/","provider":"claude","status":"running",
+            {"agent":{"id":"a1","title":null,"cwd":"/home/user/repo/rusty-island/","provider":"claude","status":"running",
               "pendingPermissions":[{"id":"p1","provider":"claude","name":"Bash","kind":"tool","title":"Run npm test"}]},"project":{}},
             {"agent":{"id":"a2","title":"Fix bug","provider":"codex","status":"idle","lastError":{"message":"boom"}}}]}}}"#;
         let Incoming::Agents(a) = parse(m) else { panic!("agents") };
