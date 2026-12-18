@@ -48,7 +48,7 @@ command = "claude"       # the coding agent the control center runs (milestone 2
 
 ```
 crates/core      pure logic, no I/O: island reducer, springs, i18n (en/ko), config     (tested)
-crates/draw      tiny-skia + ab_glyph renderer -> premultiplied RGBA, the same on both systems
+crates/draw      tiny-skia + swash renderer -> premultiplied RGBA, the same on both systems
 crates/platform  Island controller + backends: win/ (layered window, SMTC, notifications, desktops)
 app              the rusty-island binary
 integrations/    winrust/: the WinRust Mac style patch and its installer

@@ -188,17 +188,39 @@ mod cred {
         CREDUI_FLAGS_INCORRECT_PASSWORD, CREDUI_FLAGS_KEEP_USERNAME, CREDUI_INFOW, CredFree, CredReadW, CredUIPromptForCredentialsW, CredWriteW,
     };
 
+    struct Credential(std::ptr::NonNull<CREDENTIALW>);
+
+    impl Drop for Credential {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the single allocation returned by CredReadW.
+            unsafe { CredFree(self.0.as_ptr().cast()) };
+        }
+    }
+
+    // SAFETY: a non-null blob must be readable for size bytes during this call.
+    unsafe fn decode_blob(blob: *const u8, size: u32) -> Option<String> {
+        use windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE;
+        if blob.is_null() || size == 0 || size > CRED_MAX_CREDENTIAL_BLOB_SIZE || !size.is_multiple_of(2) {
+            return None;
+        }
+        // Generic credentials are byte buffers, not necessarily aligned for u16.
+        let bytes = unsafe { std::slice::from_raw_parts(blob, size as usize) };
+        let units = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes);
+        char::decode_utf16(units).collect::<Result<String, _>>().ok()
+    }
+
     pub fn read(target: &str) -> Option<String> {
         let t = wide(target);
         let mut c: *mut CREDENTIALW = std::ptr::null_mut();
-        if unsafe { CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut c) } == 0 || c.is_null() {
+        if unsafe { CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut c) } == 0 {
             return None;
         }
-        let cr = unsafe { &*c };
-        let blob = unsafe { std::slice::from_raw_parts(cr.CredentialBlob.cast::<u16>(), cr.CredentialBlobSize as usize / 2) };
-        let p = String::from_utf16_lossy(blob);
-        unsafe { CredFree(c.cast()) };
-        Some(p).filter(|p| !p.is_empty())
+        let credential = Credential(std::ptr::NonNull::new(c)?);
+        // SAFETY: the successful read supplies the record and its blob until the guard frees both.
+        unsafe {
+            let cr = credential.0.as_ref();
+            decode_blob(cr.CredentialBlob, cr.CredentialBlobSize)
+        }
     }
 
     pub fn write(target: &str, password: &str) {
@@ -248,5 +270,36 @@ mod cred {
         let out = (r == 0 && n > 0).then(|| String::from_utf16_lossy(&pw[..n]));
         pw.fill(0);
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::decode_blob;
+        use windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE;
+
+        fn decode(bytes: &[u8]) -> Option<String> {
+            // SAFETY: the pointer and size come from the same live slice.
+            unsafe { decode_blob(bytes.as_ptr(), bytes.len() as u32) }
+        }
+
+        #[test]
+        fn reads_unaligned_utf16_le_including_surrogate_pairs() {
+            #[repr(align(2))]
+            struct Buffer([u8; 9]);
+            let bytes = Buffer([0, 0x41, 0, 0x00, 0xac, 0x01, 0xd8, 0x37, 0xdc]);
+            assert_eq!(decode(&bytes.0[1..]).as_deref(), Some("A가𐐷"));
+        }
+
+        #[test]
+        fn rejects_missing_truncated_and_invalid_blobs() {
+            assert_eq!(unsafe { decode_blob(std::ptr::null(), 2) }, None);
+            assert_eq!(decode(&[]), None);
+            assert_eq!(decode(&[65, 0, 66]), None);
+            assert_eq!(decode(&[0, 0xd8]), None);
+            let limit = CRED_MAX_CREDENTIAL_BLOB_SIZE as usize;
+            let bytes = vec![0; limit + 2];
+            assert_eq!(decode(&bytes[..limit]).unwrap().len(), limit / 2);
+            assert_eq!(decode(&bytes), None);
+        }
     }
 }

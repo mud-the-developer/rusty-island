@@ -1,4 +1,4 @@
-//! rusty-island's renderer: tiny-skia shapes and ab_glyph text into a premultiplied RGBA pixmap. The platforms only
+//! rusty-island's renderer: tiny-skia shapes and swash text into a premultiplied RGBA pixmap. The platforms only
 //! copy the pixels to their surface (a layered window on Windows, a wl_shm buffer on Wayland), so both look the same.
 
 mod companion;

@@ -10,5 +10,5 @@ authors.workspace = true
 [dependencies]
 island-core.workspace = true
 tiny-skia.workspace = true
-ab_glyph.workspace = true
+swash.workspace = true
 memmap2.workspace = true

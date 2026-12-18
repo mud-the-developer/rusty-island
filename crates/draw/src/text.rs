@@ -1,10 +1,15 @@
-//! Text with ab_glyph. Font files are memory-mapped (shared, file-backed pages: a 4 MB CJK font costs almost no
+//! Text with swash. Font files are memory-mapped (shared, file-backed pages: a 4 MB CJK font costs almost no
 //! private memory), glyph outlines are read on demand, and rasterized glyphs are cached by size.
 //! Each weight is a chain of fonts: a Latin UI face first, then a CJK face for Hangul and other scripts.
 
 use crate::Rgba;
-use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
 use std::{collections::HashMap, path::PathBuf};
+use swash::{
+    CacheKey, FontRef, GlyphId,
+    proxy::{CharmapProxy, MetricsProxy},
+    scale::{Render, ScaleContext, Source, image::Image},
+    zeno::{Format, Vector},
+};
 use tiny_skia::Pixmap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,29 +25,71 @@ pub struct FontSpec {
     pub index: u32,
 }
 
-struct Raster {
-    left: i32,
-    top: i32,
-    w: usize,
-    h: usize,
-    cov: Vec<u8>,
+struct Face {
+    data: memmap2::Mmap,
+    offset: u32,
+    key: CacheKey,
+    cmap: CharmapProxy,
+    metrics: MetricsProxy,
+    height: f32,
+}
+
+impl Face {
+    // Reuse the collection offset and cache identity from the initial lookup.
+    fn font(&self) -> FontRef<'_> {
+        FontRef { data: &self.data, offset: self.offset, key: self.key }
+    }
+
+    fn advance(&self, g: GlyphId, px: f32) -> f32 {
+        let metrics = self.metrics.materialize_glyph_metrics(&self.font(), &[]);
+        metrics.advance_width(g) * (px / self.height)
+    }
+
+    fn render(&self, context: &mut ScaleContext, g: GlyphId, px: f32, frac: u8) -> Option<Image> {
+        // Zero requests unscaled outlines from swash, not invisible text.
+        let ppem = px * f32::from(self.metrics.units_per_em()) / self.height;
+        if !ppem.is_finite() || ppem <= 0.0 {
+            return None;
+        }
+        let mut scaler = context.builder(self.font()).size(ppem).hint(false).build();
+        let offset = Vector::new(f32::from(frac) / 4.0, 0.0);
+        Render::new(&[Source::Outline]).format(Format::Alpha).offset(offset).render(&mut scaler, g)
+    }
+}
+
+struct Faces {
+    regular: Vec<Face>,
+    bold: Vec<Face>,
+}
+
+impl Faces {
+    fn chain(&self, w: Weight) -> &[Face] {
+        if w == Weight::Bold && !self.bold.is_empty() { &self.bold } else { &self.regular }
+    }
 }
 
 pub struct Fonts {
-    regular: Vec<FontRef<'static>>,
-    bold: Vec<FontRef<'static>>,
-    cache: HashMap<(Weight, usize, u16, u16), Option<Raster>>,
+    faces: Faces,
+    context: ScaleContext,
+    cache: HashMap<(CacheKey, GlyphId, u32, u8), Option<Image>>,
 }
 
-fn load(specs: &[FontSpec]) -> Vec<FontRef<'static>> {
+fn load(specs: &[FontSpec]) -> Vec<Face> {
     specs
         .iter()
         .filter_map(|s| {
             let file = std::fs::File::open(&s.path).ok()?;
-            // SAFETY: font files are not rewritten while the program runs; a changed file would only garble glyphs
-            let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-            let bytes: &'static [u8] = Box::leak(Box::new(map)); // kept for the program's life, like the fonts
-            FontRef::try_from_slice_and_index(bytes, s.index).ok()
+            // SAFETY: the system font files are not rewritten while mapped.
+            let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+            let font = FontRef::from_index(&data, s.index as usize)?;
+            let metrics = MetricsProxy::from_font(&font);
+            let m = metrics.materialize_metrics(&font, &[]);
+            // Our px is ascender minus descender; swash reports descent as a positive distance.
+            let height = m.ascent + m.descent;
+            if height <= 0.0 || m.units_per_em == 0 {
+                return None;
+            }
+            Some(Face { offset: font.offset, key: font.key, cmap: font.charmap().proxy(), metrics, height, data })
         })
         .collect()
 }
@@ -51,43 +98,37 @@ impl Fonts {
     /// The regular and bold chains. Missing files are skipped; text in a script no font has is left out.
     #[must_use]
     pub fn new(regular: &[FontSpec], bold: &[FontSpec]) -> Self {
-        let regular = load(regular);
-        let mut bold = load(bold);
-        if bold.is_empty() {
-            bold = regular.clone();
-        }
-        Self { regular, bold, cache: HashMap::new() }
+        let faces = Faces { regular: load(regular), bold: load(bold) };
+        Self { faces, context: ScaleContext::new(), cache: HashMap::new() }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.regular.is_empty()
-    }
-
-    fn chain(&self, w: Weight) -> &[FontRef<'static>] {
-        if w == Weight::Bold { &self.bold } else { &self.regular }
+        self.faces.regular.is_empty()
     }
 
     /// The first font of the chain that has `c`.
-    fn face_for(&self, w: Weight, c: char) -> Option<(usize, GlyphId)> {
-        self.chain(w).iter().enumerate().find_map(|(i, f)| {
-            let g = f.glyph_id(c);
-            (g.0 != 0).then_some((i, g))
+    fn face_for(chain: &[Face], c: char) -> Option<(&Face, GlyphId)> {
+        chain.iter().find_map(|face| {
+            let g = face.cmap.materialize(&face.font()).map(c);
+            (g != 0).then_some((face, g))
         })
     }
 
     /// Width of `s` in pixels.
     pub fn measure(&self, s: &str, px: f32, w: Weight) -> f32 {
-        self.advances(s, px, w).iter().map(|a| a.1).sum()
+        if !px.is_finite() || px <= 0.0 {
+            return 0.0;
+        }
+        self.advances(s, px, w).map(|a| a.1).sum()
     }
 
-    fn advances(&self, s: &str, px: f32, w: Weight) -> Vec<(char, f32)> {
-        s.chars()
-            .map(|c| {
-                let adv = self.face_for(w, c).map_or(0.0, |(i, g)| self.chain(w)[i].as_scaled(PxScale::from(px)).h_advance(g));
-                (c, adv)
-            })
-            .collect()
+    fn advances(&self, s: &str, px: f32, w: Weight) -> impl Iterator<Item = (char, f32)> {
+        let chain = self.faces.chain(w);
+        s.chars().map(move |c| {
+            let adv = Self::face_for(chain, c).map_or(0.0, |(face, g)| face.advance(g, px));
+            (c, adv)
+        })
     }
 
     /// The longest start of `s` that fits in `max` pixels, with "…" when it was cut.
@@ -111,56 +152,45 @@ impl Fonts {
     /// Draws `s` with its baseline at `y`, starting at `x`. Returns the pen position after it.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, pm: &mut Pixmap, s: &str, x: f32, y: f32, px: f32, w: Weight, color: Rgba) -> f32 {
+        if !px.is_finite() || px <= 0.0 {
+            return x;
+        }
+        let chain = self.faces.chain(w);
         let mut pen = x;
         for c in s.chars() {
-            let Some((face, g)) = self.face_for(w, c) else { continue };
-            let font = self.chain(w)[face].clone();
-            let scaled = font.as_scaled(PxScale::from(px));
-            let adv = scaled.h_advance(g);
-            // the glyph at a quarter-pixel horizontal offset: even spacing without a raster per exact position
-            let frac = ((pen - pen.floor()) * 4.0).round() as u16 % 4;
-            let key = (w, face, g.0, (px * 4.0).round() as u16 * 4 + frac);
-            if self.cache.len() > 4096 {
+            let Some((face, g)) = Self::face_for(chain, c) else { continue };
+            let frac = ((pen - pen.floor()) * 4.0).round() as u8 % 4;
+            let key = (face.key, g, px.to_bits(), frac);
+            if self.cache.len() >= 4096 {
                 self.cache.clear();
             }
-            let raster = self.cache.entry(key).or_insert_with(|| {
-                let glyph = g.with_scale_and_position(PxScale::from(px), ab_glyph::point(f32::from(frac) / 4.0, 0.0));
-                let outlined = font.outline_glyph(glyph)?;
-                let b = outlined.px_bounds();
-                let (rw, rh) = (b.width() as usize, b.height() as usize);
-                let mut cov = vec![0u8; rw * rh];
-                outlined.draw(|gx, gy, v| {
-                    if let Some(p) = cov.get_mut(gy as usize * rw + gx as usize) {
-                        *p = (v.clamp(0.0, 1.0) * 255.0) as u8;
-                    }
-                });
-                Some(Raster { left: b.min.x as i32, top: b.min.y as i32, w: rw, h: rh, cov })
-            });
+            let raster = self.cache.entry(key).or_insert_with(|| face.render(&mut self.context, g, px, frac));
             if let Some(r) = raster {
                 blend(pm, r, pen.floor() as i32, y.round() as i32, color);
             }
-            pen += adv;
+            pen += face.advance(g, px);
         }
         pen
     }
 }
 
 /// Coverage `r` in `color` over the premultiplied pixmap, at pen (x, baseline y).
-fn blend(pm: &mut Pixmap, r: &Raster, x: i32, y: i32, color: Rgba) {
+fn blend(pm: &mut Pixmap, r: &Image, x: i32, y: i32, color: Rgba) {
+    let b = r.placement;
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let ca = u32::from(color.3);
-    for gy in 0..r.h as i32 {
-        let py = y + r.top + gy;
+    for gy in 0..b.height as i32 {
+        let py = y - b.top + gy;
         if py < 0 || py >= ph {
             continue;
         }
-        for gx in 0..r.w as i32 {
-            let px = x + r.left + gx;
+        for gx in 0..b.width as i32 {
+            let px = x + b.left + gx;
             if px < 0 || px >= pw {
                 continue;
             }
-            let cov = u32::from(r.cov[(gy as usize) * r.w + gx as usize]);
+            let cov = u32::from(r.data[gy as usize * b.width as usize + gx as usize]);
             if cov == 0 {
                 continue;
             }
