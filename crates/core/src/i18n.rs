@@ -35,6 +35,7 @@ pub enum Key {
     ForToday,
     UntilResumed,
     UntilResumedHint,
+    Paused,
 }
 
 #[must_use]
@@ -69,6 +70,8 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::Ko, UntilResumed) => "다시 켤 때까지",
         (Lang::En, UntilResumedHint) => "Until Ctrl+Alt+N",
         (Lang::Ko, UntilResumedHint) => "Ctrl+Alt+N을 누를 때까지",
+        (Lang::En, Paused) => "Paused",
+        (Lang::Ko, Paused) => "일시중지됨",
     }
 }
 

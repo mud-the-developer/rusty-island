@@ -238,7 +238,8 @@ fn compact(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f3
     let px = 12.0 * s;
     let label = if v.state.app.is_empty() { t(v.lang, Key::Desktop) } else { v.state.app.as_str() };
     let room = (right - 12.0 * s) - (dx + 6.0 * s);
-    if room > px {
+    // paused is private: the front app is nobody's business
+    if room > px && !quiet {
         let text = fonts.fit(label, px, Weight::Bold, room);
         let tw = fonts.measure(&text, px, Weight::Bold);
         let tx = (x + (w - tw) / 2.0).max(dx + 6.0 * s);
@@ -430,6 +431,8 @@ fn card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f32, 
         // the song on top, then who sings it (or the player's title when the track names no artist)
         Some(m) if m.title.trim().is_empty() => (m.artist.clone(), st.title.clone()),
         Some(m) => (m.title.clone(), if m.artist.trim().is_empty() { st.title.clone() } else { m.artist.clone() }),
+        // paused: no window title either
+        None if st.quiet_until.is_some() => (String::new(), String::new()),
         None => (st.title.clone(), t(v.lang, Key::Nothing).to_string()),
     };
     let media = st.media.is_some();
@@ -458,6 +461,7 @@ fn chip_text(v: &IslandView) -> String {
         Some(Feedback::MediaToggle) => t(v.lang, Key::MediaToggle).to_string(),
         Some(Feedback::ControlCenter) => t(v.lang, Key::ControlCenter).to_string(),
         Some(Feedback::Workspace) => format!("{} {}", t(v.lang, Key::Workspace), st.workspaces.get(st.active_workspace).map_or("", String::as_str)),
+        None if st.quiet_until.is_some() => t(v.lang, Key::Paused).to_string(),
         None if st.app.is_empty() => t(v.lang, Key::Desktop).to_string(),
         None => st.app.clone(),
     }
@@ -936,6 +940,27 @@ mod tests {
         assert!(lit.blue() > 200 && lit.red() < 200, "the moon's lit edge: {lit:?}");
         let cut = pm.pixel((right - 2.5) as u32, 12).unwrap();
         assert!(cut.blue() < 60, "its cut-out side is black: {cut:?}");
+    }
+
+    #[test]
+    fn a_paused_notch_does_not_name_the_front_app() {
+        // the system's bold face where there is one; without it nothing is drawn and the test proves nothing
+        let bold = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default()).join("Fonts").join("segoeuib.ttf");
+        let spec = vec![crate::FontSpec { path: bold, index: 0 }];
+        let mut fonts = Fonts::new(&spec, &spec);
+        let shot = |st: &AppState, fonts: &mut Fonts| {
+            let mut pm = Pixmap::new(480, 100).unwrap();
+            draw_island(&mut pm, fonts, &view(st, 28.0));
+            // the middle of the compact notch, where the app's name goes
+            (175..290).flat_map(|x| (6..22).map(move |y| (x, y))).filter(|&(x, y)| pm.pixel(x, y).unwrap().red() > 120).count()
+        };
+        let mut st = AppState { app: "Secret Chat".into(), ..AppState::default() };
+        let shown = shot(&st, &mut fonts);
+        st.quiet_until = Some(u64::MAX);
+        let paused = shot(&st, &mut fonts);
+        if shown > 0 {
+            assert_eq!(paused, 0, "no text in the middle while paused");
+        }
     }
 
     #[test]
