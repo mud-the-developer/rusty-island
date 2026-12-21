@@ -28,6 +28,13 @@ pub enum Key {
     Notification,
     Nothing,
     NowPlaying,
+    PauseNotifications,
+    ResumeNotifications,
+    HideNotch,
+    ForAnHour,
+    ForToday,
+    UntilResumed,
+    UntilResumedHint,
 }
 
 #[must_use]
@@ -48,6 +55,20 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::Ko, Nothing) => "재생 중인 항목 없음",
         (Lang::En, NowPlaying) => "Now playing",
         (Lang::Ko, NowPlaying) => "지금 재생 중",
+        (Lang::En, PauseNotifications) => "Pause pop-ups",
+        (Lang::Ko, PauseNotifications) => "알림 일시중지",
+        (Lang::En, ResumeNotifications) => "Resume pop-ups",
+        (Lang::Ko, ResumeNotifications) => "알림 다시 켜기",
+        (Lang::En, HideNotch) => "Hide the notch",
+        (Lang::Ko, HideNotch) => "노치 숨기기",
+        (Lang::En, ForAnHour) => "For 1 hour",
+        (Lang::Ko, ForAnHour) => "1시간",
+        (Lang::En, ForToday) => "Until tomorrow",
+        (Lang::Ko, ForToday) => "오늘 하루",
+        (Lang::En, UntilResumed) => "Until I turn them back on",
+        (Lang::Ko, UntilResumed) => "다시 켤 때까지",
+        (Lang::En, UntilResumedHint) => "Until Ctrl+Alt+N",
+        (Lang::Ko, UntilResumedHint) => "Ctrl+Alt+N을 누를 때까지",
     }
 }
 

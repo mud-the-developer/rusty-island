@@ -4,12 +4,15 @@
 mod companion;
 mod desk;
 pub mod paseo;
+mod pause;
 mod toasts;
+
+pub use pause::wake_running;
 
 use crate::Island;
 use island_core::{
     Snapshot,
-    island::{AppEvent, Effect},
+    island::{AppEvent, Effect, QUIET_FOREVER},
 };
 use std::{
     cell::RefCell,
@@ -37,8 +40,8 @@ use windows_sys::Win32::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, GetMessageW, GetWindow, HWND_TOPMOST, IDC_ARROW,
             KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer,
             SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
-            WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_POPUP,
+            WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
@@ -161,6 +164,7 @@ pub fn run(island: Island, demo: bool) {
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
     }
     toasts::watch();
+    pause::register_hotkey(hwnd);
     if demo {
         unsafe { SetTimer(hwnd, DEMO, 2_500, None) };
     }
@@ -270,6 +274,9 @@ impl App {
 
     /// Copies the frame (RGBA) into the DIB (BGRA) and hands it to the window at the top centre of the primary screen.
     fn present(&mut self) {
+        if pause::hidden() {
+            return; // drawn again when it comes back
+        }
         let (w, h) = self.island.size();
         if self.bmp_size != (w, h) {
             if !self.bmp.is_null() {
@@ -412,9 +419,52 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let e = a.island.click(lo(lp), hi(lp), now_ms);
             a.event(e);
         }),
-        WM_RBUTTONUP => with(|a| {
+        // the pause menu; the borrow is let go while it is open, as the menu runs its own message loop
+        WM_RBUTTONUP => {
+            let Some((lang, quiet)) = with(|a| (a.island.lang(), a.island.state.quiet(a.now()))) else { return 0 };
+            match pause::menu(hwnd, lang, quiet) {
+                Some(pause::Pick::Quiet(d)) => with(|a| {
+                    let now_ms = a.now();
+                    let until = d.map(|d| if d == QUIET_FOREVER { QUIET_FOREVER } else { now_ms + d });
+                    unsafe {
+                        match d {
+                            Some(d) if d != QUIET_FOREVER => SetTimer(hwnd, pause::QUIET_END, pause::timer_ms(d), None),
+                            _ => KillTimer(hwnd, pause::QUIET_END) as usize,
+                        };
+                    }
+                    a.event(AppEvent::SetQuiet { until, now_ms });
+                }),
+                Some(pause::Pick::Hide(d)) => with(|a| {
+                    if a.hovered {
+                        a.hovered = false;
+                        a.island.set_pointer(None);
+                        a.event(AppEvent::HoverChanged(false));
+                    }
+                    pause::hide(hwnd, d);
+                }),
+                None => Some(()),
+            }
+        }
+        WM_HOTKEY if wp == pause::HOTKEY as usize => {
+            if pause::hidden() {
+                show_again(hwnd)
+            } else {
+                with(|a| {
+                    if a.hovered {
+                        a.hovered = false;
+                        a.island.set_pointer(None);
+                        a.event(AppEvent::HoverChanged(false));
+                    }
+                    pause::hide(hwnd, None);
+                })
+            }
+        }
+        pause::SHOW_AGAIN => show_again(hwnd),
+        WM_TIMER if wp == pause::UNHIDE => show_again(hwnd),
+        WM_TIMER if wp == pause::QUIET_END => with(|a| {
+            unsafe { KillTimer(hwnd, pause::QUIET_END) };
             let now_ms = a.now();
-            a.event(AppEvent::SecondaryClick { now_ms });
+            a.event(AppEvent::SetQuiet { until: None, now_ms });
         }),
         WM_MOUSEWHEEL => with(|a| {
             let now_ms = a.now();
@@ -481,6 +531,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         return 0;
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Brings a hidden notch back, drawn as it is now.
+fn show_again(hwnd: HWND) -> Option<()> {
+    pause::show(hwnd);
+    with(|a| {
+        a.island.frame(16.0);
+        a.present();
+        a.raise();
+    })
 }
 
 impl Drop for App {

@@ -18,6 +18,8 @@ fn config(dir: Option<std::path::PathBuf>) -> Config {
 fn main() {
     use island_platform::win;
     if !win::single_instance() {
+        // already running: a second start brings a hidden notch back
+        let _ = win::wake_running();
         return;
     }
     let demo = std::env::args().any(|a| a == "--demo");

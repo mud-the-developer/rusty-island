@@ -18,6 +18,7 @@ const FAINT: Rgba = Rgba(255, 255, 255, 60);
 const GREEN: Rgba = Rgba(48, 209, 88, 255);
 const ORANGE: Rgba = Rgba(255, 159, 10, 255);
 const BLUE: Rgba = Rgba(10, 132, 255, 255);
+const MOON: Rgba = Rgba(175, 160, 255, 255);
 
 /// What the status dot and the chip say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +206,9 @@ fn compact(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f3
     let s = v.scale;
     let cy = y + h / 2.0;
     let accent = Accent::of(v.state);
+    let quiet = v.state.quiet_until.is_some();
     if accent == Accent::Playing
+        && !quiet
         && let Some(m) = &v.state.media
     {
         compact_song(pm, fonts, v, m, (x, y, w, h), a);
@@ -221,9 +224,12 @@ fn compact(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f3
         }
         dx += dw + 4.0 * s;
     }
-    // the status dot on the right
+    // the status dot on the right; a moon while pop-ups are paused (orange when something came meanwhile)
     let right = x + w - 12.0 * s;
-    if let Some(c) = accent.color()
+    if quiet {
+        let c = if v.state.unread > 0 { ORANGE } else { MOON };
+        moon(pm, right - 4.5 * s, cy, 4.5 * s, c.with_alpha(a));
+    } else if let Some(c) = accent.color()
         && let Some(p) = PathBuilder::from_circle(right - 3.5 * s, cy, 3.5 * s)
     {
         fill(pm, &p, c.with_alpha(a));
@@ -795,6 +801,16 @@ pub(crate) fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     b.finish()
 }
 
+/// A crescent: a disc with a smaller one cut out of its upper right (in the pill's black).
+fn moon(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, c: Rgba) {
+    if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
+        fill(pm, &p, c);
+    }
+    if let Some(p) = PathBuilder::from_circle(cx + r * 0.45, cy - r * 0.35, r * 0.8) {
+        fill(pm, &p, BG);
+    }
+}
+
 fn play_icon(cx: f32, cy: f32, r: f32) -> Option<Path> {
     let mut b = PathBuilder::new();
     b.move_to(cx - r * 0.55, cy - r);
@@ -906,6 +922,20 @@ mod tests {
         let events: Vec<&AppEvent> = d.targets.iter().map(|t| &t.1).collect();
         assert_eq!(events[1..3], [&AppEvent::ClearGroup { app: "Slack".into() }, &AppEvent::ToggleGroup { app: "Slack".into() }]);
         assert!(events.contains(&&AppEvent::NoteClicked { id: 1 }));
+    }
+
+    #[test]
+    fn a_paused_notch_shows_a_moon_instead_of_the_song() {
+        let mut pm = Pixmap::new(480, 100).unwrap();
+        let mut fonts = Fonts::new(&[], &[]);
+        let m = Media { title: "Song".into(), playing: true, tint: Some([255, 0, 0]), ..Media::default() };
+        let st = AppState { media: Some(m), quiet_until: Some(u64::MAX), ..AppState::default() };
+        let (x, _, w, _) = draw_island(&mut pm, &mut fonts, &view(&st, 28.0)).rect;
+        let right = x + w - 12.0;
+        let lit = pm.pixel((right - 7.0) as u32, 14).unwrap();
+        assert!(lit.blue() > 200 && lit.red() < 200, "the moon's lit edge: {lit:?}");
+        let cut = pm.pixel((right - 2.5) as u32, 12).unwrap();
+        assert!(cut.blue() < 60, "its cut-out side is black: {cut:?}");
     }
 
     #[test]

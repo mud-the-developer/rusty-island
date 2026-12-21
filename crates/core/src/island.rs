@@ -45,7 +45,13 @@ pub struct AppState {
     pub auto_open_until_ms: Option<u64>,
     pub workspaces: Vec<String>,
     pub active_workspace: usize,
+    /// Paused until then (the caller's clock), [`QUIET_FOREVER`] until turned back on: nothing drops down by itself
+    /// (no banner, no new track); notifications still collect in the list and count as unread.
+    pub quiet_until: Option<u64>,
 }
+
+/// `quiet_until` for "until I turn it back on".
+pub const QUIET_FOREVER: u64 = u64::MAX;
 
 impl Default for AppState {
     fn default() -> Self {
@@ -65,6 +71,7 @@ impl Default for AppState {
             auto_open_until_ms: None,
             workspaces: vec!["1".into()],
             active_workspace: 0,
+            quiet_until: None,
         }
     }
 }
@@ -145,6 +152,12 @@ impl AppState {
         rows
     }
 
+    /// Whether pop-ups are paused at `now_ms`.
+    #[must_use]
+    pub fn quiet(&self, now_ms: u64) -> bool {
+        self.quiet_until.is_some_and(|until| until > now_ms)
+    }
+
     fn max_scroll(&self) -> usize {
         self.rows().len().saturating_sub(LIST_CARDS)
     }
@@ -194,6 +207,11 @@ pub enum AppEvent {
     /// Clear every notification of one app.
     ClearGroup {
         app: String,
+    },
+    /// Pause pop-ups until then (the caller's clock; [`QUIET_FOREVER`] for good), or turn them back on (None).
+    SetQuiet {
+        until: Option<u64>,
+        now_ms: u64,
     },
     /// The player's buttons.
     MediaPlayPause,
@@ -260,9 +278,14 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             let new: Vec<Note> =
                 if state.started { snapshot.notes.iter().filter(|n| !state.notes.iter().any(|o| o.id == n.id)).cloned().collect() } else { Vec::new() };
             next.notes = snapshot.notes;
+            if next.quiet_until.is_some_and(|u| u <= now_ms) {
+                next.quiet_until = None; // the pause ran out
+            }
+            let quiet = next.quiet(now_ms);
             // a new track: the player drops down for a moment, unless a banner or the pointer is there already
             let track = |m: &Option<Media>| m.as_ref().map(|m| (m.title.clone(), m.artist.clone()));
             if state.started
+                && !quiet
                 && next.media.as_ref().is_some_and(|m| m.playing)
                 && track(&next.media) != track(&state.media)
                 && !next.hovered
@@ -273,7 +296,10 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
             }
             next.started = true;
             settle(&mut next);
-            if !new.is_empty() {
+            if quiet && !next.hovered {
+                // paused: no banner, so nothing was shown to dismiss; the list keeps them and the notch counts them
+                next.unread += new.len();
+            } else if !new.is_empty() {
                 for n in &new {
                     effects.push(Effect::DismissNotification { id: n.id, delay_ms: NOTIFICATION_DISMISS_DELAY_MS, auto: true });
                 }
@@ -349,6 +375,15 @@ pub fn reduce(state: &AppState, event: AppEvent) -> (AppState, Vec<Effect>) {
                 next.scroll = at.unwrap_or(next.scroll);
             }
             settle(&mut next);
+        }
+        AppEvent::SetQuiet { until, now_ms } => {
+            next.quiet_until = until;
+            if until.is_some() && next.feedback.is_none() && !next.hovered {
+                // what was dropping down goes back up
+                next.fresh.clear();
+                next.auto_open_until_ms = None;
+            }
+            sync_mode(&mut next, now_ms);
         }
         AppEvent::MediaPlayPause => {
             // show the new state at once; the next snapshot confirms it
@@ -585,6 +620,34 @@ mod tests {
         assert_eq!(s3.mode, UiMode::Compact, "a paused track does not pop up");
         let (s4, _) = reduce(&s2, AppEvent::Tick { now_ms: 1_000 + TRACK_OPEN_MS });
         assert_eq!(s4.mode, UiMode::Compact);
+    }
+
+    #[test]
+    fn a_pause_keeps_everything_from_dropping_down_until_it_ends() {
+        let (s, _) = reduce(&AppState::default(), playing(song("A", true)));
+        let (s, _) = reduce(&s, AppEvent::SetQuiet { until: Some(10_000), now_ms: 1_000 });
+        assert!(s.quiet(1_000));
+        // a new track and a new notification: nothing opens, the notification is counted and kept
+        let snap = |media, notes: Vec<Note>, now_ms| AppEvent::SnapshotUpdated { snapshot: Snapshot { media, notes, ..Snapshot::default() }, now_ms };
+        let (s, fx) = reduce(&s, snap(song("B", true), vec![note(1, "hi")], 2_000));
+        assert_eq!((s.mode, s.unread, s.fresh.len(), s.notes.len()), (UiMode::Compact, 1, 0, 1));
+        assert!(fx.is_empty(), "nothing shown, nothing auto-dismissed: {fx:?}");
+        // hovering still lists it
+        let (h, _) = reduce(&s, AppEvent::HoverChanged(true));
+        assert!(matches!(h.listing(), Listing::Center { total: 1, .. }));
+        // after the pause ends the next one drops down again
+        let (s, _) = reduce(&s, snap(song("B", true), vec![note(2, "yo"), note(1, "hi")], 11_000));
+        assert_eq!((s.quiet_until, s.mode, s.fresh.len()), (None, UiMode::Open, 1));
+    }
+
+    #[test]
+    fn pausing_puts_away_a_banner_and_turning_back_on_clears_the_pause() {
+        let s = AppState { fresh: vec![note(1, "x")], auto_open_until_ms: Some(5_000), mode: UiMode::Open, started: true, ..AppState::default() };
+        let (s, _) = reduce(&s, AppEvent::SetQuiet { until: Some(QUIET_FOREVER), now_ms: 1_000 });
+        assert_eq!((s.mode, s.fresh.len()), (UiMode::Compact, 0));
+        assert!(s.quiet(u64::MAX - 1));
+        let (s, _) = reduce(&s, AppEvent::SetQuiet { until: None, now_ms: 2_000 });
+        assert!(!s.quiet(2_000));
     }
 
     #[test]
