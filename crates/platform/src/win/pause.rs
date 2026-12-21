@@ -6,15 +6,22 @@ use island_core::{
     i18n::{Key, Lang, t},
     island::QUIET_FOREVER,
 };
+use island_draw::{MenuGlyph, MenuLine, Pixmap, menu_hit};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT},
-    System::SystemInformation::GetLocalTime,
+    Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
+    Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
+    },
+    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime},
     UI::{
-        Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, VK_ESCAPE},
         WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorPos, KillTimer, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SW_HIDE,
-            SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WM_APP, WM_NULL,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+            WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
@@ -89,34 +96,182 @@ pub(super) enum Pick {
 
 const HOUR: u64 = 3_600_000;
 
-/// The right-click menu at the cursor. `quiet`: pop-ups are paused now.
-pub(super) fn menu(hwnd: HWND, lang: Lang, quiet: bool) -> Option<Pick> {
-    let label = |k| super::desk::wide(t(lang, k));
+/// Draws the menu: its surface, each choice's rectangle and id, and the shadow margin around the panel, for `hover` (an index into the lines).
+pub(super) type Render<'a> = dyn FnMut(&[MenuLine<'static>], Option<usize>) -> Option<crate::MenuFrame> + 'a;
+
+/// The menu's own window class.
+const MENU_CLASS: &str = "rusty_island_menu";
+/// Set when the menu window loses the mouse capture (another window took it, or Alt+Tab): the menu closes.
+static CAPTURE_LOST: AtomicBool = AtomicBool::new(false);
+const ESC_CHECK: usize = 1;
+
+unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CAPTURECHANGED {
+        CAPTURE_LOST.store(true, Relaxed);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Copies `pm` (premultiplied RGBA) to the layered window `w` at `pos`.
+fn put(w: HWND, pm: &Pixmap, pos: POINT) {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: pw,
+                biHeight: -ph,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            ..std::mem::zeroed()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(std::ptr::null_mut(), &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            return;
+        }
+        let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (pw * ph * 4) as usize);
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(pm.data().as_chunks::<4>().0) {
+            *d = [s[2], s[1], s[0], s[3]];
+        }
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let old = SelectObject(dc, bmp);
+        let size = SIZE { cx: pw, cy: ph };
+        let origin = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+        UpdateLayeredWindow(w, std::ptr::null_mut(), &pos, &size, dc, &origin, 0, &blend, ULW_ALPHA);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        DeleteObject(bmp);
+    }
+}
+
+/// The right-click menu at the cursor, drawn in the island's own look by `render`. `quiet`: pop-ups are paused now.
+/// It takes the mouse but not the keyboard focus (the window in front stays in front); a click outside, Esc, or
+/// another window taking the mouse closes it.
+pub(super) fn menu(lang: Lang, quiet: bool, render: &mut Render) -> Option<Pick> {
+    let mut lines = Vec::new();
+    if quiet {
+        lines.push(MenuLine::Action(1, MenuGlyph::Bell, t(lang, Key::ResumeNotifications)));
+        lines.push(MenuLine::Separator);
+    }
+    lines.extend([
+        MenuLine::Title(MenuGlyph::Moon, t(lang, Key::PauseNotifications)),
+        MenuLine::Choice(2, t(lang, Key::ForAnHour)),
+        MenuLine::Choice(3, t(lang, Key::ForToday)),
+        MenuLine::Choice(4, t(lang, Key::UntilResumed)),
+        MenuLine::Separator,
+        MenuLine::Title(MenuGlyph::Hidden, t(lang, Key::HideNotch)),
+        MenuLine::Choice(5, t(lang, Key::ForAnHour)),
+        MenuLine::Choice(6, t(lang, Key::UntilResumedHint)),
+    ]);
+    let (pm, mut hits, margin) = render(&lines, None)?;
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let picked = unsafe {
-        let m = CreatePopupMenu();
-        if m.is_null() {
+        let inst = GetModuleHandleW(std::ptr::null());
+        let class = super::desk::wide(MENU_CLASS);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(menu_proc),
+            hInstance: inst,
+            lpszClassName: class.as_ptr(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc); // fails harmlessly once registered
+        let mut cur = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cur);
+        // the panel's corner at the cursor (the surface has a shadow margin around it), kept inside the work area
+        let margin = margin.round() as i32;
+        let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+        GetMonitorInfoW(mon, &mut mi);
+        let wa = mi.rcWork;
+        let x = (cur.x - margin).min(wa.right - pw + margin).max(wa.left - margin);
+        let y = (cur.y - margin + 2).min(wa.bottom - ph + margin).max(wa.top - margin);
+        let pos = POINT { x, y };
+        let w = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            x,
+            y,
+            pw,
+            ph,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null(),
+        );
+        if w.is_null() {
             return None;
         }
-        if quiet {
-            AppendMenuW(m, MF_STRING, 1, label(Key::ResumeNotifications).as_ptr());
+        put(w, &pm, pos);
+        drop(pm);
+        ShowWindow(w, SW_SHOWNOACTIVATE);
+        CAPTURE_LOST.store(false, Relaxed);
+        SetCapture(w);
+        SetTimer(w, ESC_CHECK, 50, None);
+        let mut hover: Option<usize> = None;
+        let mut picked = 0u32;
+        let mut msg: MSG = std::mem::zeroed();
+        loop {
+            if CAPTURE_LOST.load(Relaxed) {
+                break;
+            }
+            let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if r == 0 {
+                PostQuitMessage(msg.wParam as i32); // the app is quitting: leave that to the main loop
+                break;
+            }
+            if r < 0 {
+                break;
+            }
+            if msg.hwnd == w {
+                let (mx, my) = (f32::from(msg.lParam as u16 as i16), f32::from((msg.lParam >> 16) as u16 as i16));
+                let inside = mx >= 0.0 && my >= 0.0 && mx < pw as f32 && my < ph as f32;
+                match msg.message {
+                    WM_MOUSEMOVE => {
+                        let now = menu_hit(&lines, &hits, mx, my);
+                        if now != hover {
+                            hover = now;
+                            if let Some((pm, h, _)) = render(&lines, hover) {
+                                hits = h;
+                                put(w, &pm, pos);
+                            }
+                        }
+                        continue;
+                    }
+                    WM_LBUTTONUP | WM_RBUTTONUP => {
+                        if let Some(i) = menu_hit(&lines, &hits, mx, my)
+                            && let MenuLine::Choice(id, _) | MenuLine::Action(id, _, _) = lines[i]
+                        {
+                            picked = id;
+                            break;
+                        }
+                        continue;
+                    }
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if !inside => break,
+                    WM_TIMER if msg.wParam == ESC_CHECK => {
+                        if GetAsyncKeyState(i32::from(VK_ESCAPE)) < 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-        let pause = CreatePopupMenu();
-        AppendMenuW(pause, MF_STRING, 2, label(Key::ForAnHour).as_ptr());
-        AppendMenuW(pause, MF_STRING, 3, label(Key::ForToday).as_ptr());
-        AppendMenuW(pause, MF_STRING, 4, label(Key::UntilResumed).as_ptr());
-        AppendMenuW(m, MF_STRING | MF_POPUP, pause as usize, label(Key::PauseNotifications).as_ptr());
-        let hide = CreatePopupMenu();
-        AppendMenuW(hide, MF_STRING, 5, label(Key::ForAnHour).as_ptr());
-        AppendMenuW(hide, MF_STRING, 6, label(Key::UntilResumedHint).as_ptr());
-        AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(m, MF_STRING | MF_POPUP, hide as usize, label(Key::HideNotch).as_ptr());
-        let mut p = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut p);
-        // the menu closes on a click elsewhere only if its owner is in front
-        SetForegroundWindow(hwnd);
-        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_TOPALIGN, p.x, p.y, 0, hwnd, std::ptr::null());
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(m); // and the submenus with it
+        KillTimer(w, ESC_CHECK);
+        if GetCapture() == w {
+            ReleaseCapture();
+        }
+        DestroyWindow(w);
         picked
     };
     match picked {

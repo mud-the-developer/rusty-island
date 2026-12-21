@@ -10,12 +10,15 @@ use island_core::{
     island::{AppEvent, AppState, Effect, UiMode, reduce},
     spring::Spring,
 };
-use island_draw::{Drawn, FontSpec, Fonts, IslandView, Pixmap, draw_island, inside, open_height, shows_player};
+use island_draw::{Drawn, FontSpec, Fonts, IslandView, MenuLine, Pixmap, Rect, draw_island, draw_menu, inside, menu_size, open_height, shows_player};
 
 /// The notch's sizes at 100 % scale. The compact one is as tall as WinRust's 28 px Mac menu bar; the open one grows
 /// taller when it lists notifications.
 pub const COMPACT: (f32, f32) = (190.0, 28.0);
 pub const OPEN: (f32, f32) = (460.0, 88.0);
+
+/// The right-click menu's surface, each choice's rectangle and id, and the shadow margin around its panel.
+pub type MenuFrame = (Pixmap, Vec<(Rect, u32)>, f32);
 
 pub struct Island {
     pub state: AppState,
@@ -114,6 +117,16 @@ impl Island {
         // the open player keeps drawing while the song plays: its level bars dance and its progress moves
         let playing = self.state.mode == UiMode::Open && shows_player(&self.state) && self.state.media.as_ref().is_some_and(|m| m.playing);
         moving_w || moving_h || playing
+    }
+
+    /// The right-click menu with `hover` (an index into `lines`) lit: its surface, each choice's rectangle and id, and
+    /// the shadow margin around the panel.
+    #[must_use]
+    pub fn menu_frame(&mut self, lines: &[MenuLine], hover: Option<usize>) -> Option<MenuFrame> {
+        let (w, h, panel) = menu_size(&self.fonts, lines, self.scale);
+        let mut pm = Pixmap::new(w, h)?;
+        let hits = draw_menu(&mut pm, &mut self.fonts, lines, hover, self.scale);
+        Some((pm, hits, panel.0))
     }
 
     /// The last frame: premultiplied RGBA.

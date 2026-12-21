@@ -120,4 +120,24 @@ fn main() {
         let (w, h) = island.size();
         bmp(&dir.join(format!("{name}.bmp")), w, h, island.pixels());
     }
+    // the right-click menu while paused, the pointer on "1시간" under "알림 일시중지"
+    let mut island = Island::new(Config::default(), Lang::Ko, Fonts::new(&r, &b), scale);
+    use island_core::i18n::{Key, t};
+    use island_draw::{MenuGlyph, MenuLine};
+    let ko = |k| t(Lang::Ko, k);
+    let lines = [
+        MenuLine::Action(1, MenuGlyph::Bell, ko(Key::ResumeNotifications)),
+        MenuLine::Separator,
+        MenuLine::Title(MenuGlyph::Moon, ko(Key::PauseNotifications)),
+        MenuLine::Choice(2, ko(Key::ForAnHour)),
+        MenuLine::Choice(3, ko(Key::ForToday)),
+        MenuLine::Choice(4, ko(Key::UntilResumed)),
+        MenuLine::Separator,
+        MenuLine::Title(MenuGlyph::Hidden, ko(Key::HideNotch)),
+        MenuLine::Choice(5, ko(Key::ForAnHour)),
+        MenuLine::Choice(6, ko(Key::UntilResumedHint)),
+    ];
+    if let Some((pm, _, _)) = island.menu_frame(&lines, Some(3)) {
+        bmp(&dir.join("menu.bmp"), pm.width(), pm.height(), pm.data());
+    }
 }

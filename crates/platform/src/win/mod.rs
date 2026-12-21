@@ -422,7 +422,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         // the pause menu; the borrow is let go while it is open, as the menu runs its own message loop
         WM_RBUTTONUP => {
             let Some((lang, quiet)) = with(|a| (a.island.lang(), a.island.state.quiet(a.now()))) else { return 0 };
-            match pause::menu(hwnd, lang, quiet) {
+            match pause::menu(lang, quiet, &mut |lines, hover| with(|a| a.island.menu_frame(lines, hover)).flatten()) {
                 Some(pause::Pick::Quiet(d)) => with(|a| {
                     let now_ms = a.now();
                     let until = d.map(|d| if d == QUIET_FOREVER { QUIET_FOREVER } else { now_ms + d });
