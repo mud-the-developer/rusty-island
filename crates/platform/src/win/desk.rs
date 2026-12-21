@@ -87,6 +87,59 @@ impl Reader {
         Snapshot { app, title, media, notes: self.notes(), workspaces, active_workspace }
     }
 
+    /// One part of `read`, for the leak probe: "front", "desktops", "media", "notes" (listed every time) or "read".
+    #[doc(hidden)]
+    pub fn probe(&mut self, part: &str) {
+        match part {
+            "front" => drop(self.front()),
+            "desktops" => drop(desktops()),
+            "media" => drop(self.media()),
+            "notes" => drop(self.read_notes()),
+            "list" => drop(toasts()),
+            "parse" => {
+                // every toast as if new: its text and its app's picture read again
+                self.parsed.clear();
+                self.icons.clear();
+                drop(self.read_notes());
+            }
+            "icon" => {
+                if let Some(list) = toasts() {
+                    for (_, t) in list.iter().take(3) {
+                        drop(logo(t));
+                    }
+                }
+            }
+            "thread" => {
+                // what a dismiss or a media button does: a thread of its own with COM
+                let _ = std::thread::spawn(|| {
+                    com();
+                    dismiss(u64::from(u32::MAX));
+                })
+                .join();
+            }
+            "decode" => {
+                // a cover's decoding, from the picture in RI_PROBE_IMAGE
+                use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+                let Some(bytes) = std::env::var_os("RI_PROBE_IMAGE").and_then(|p| std::fs::read(p).ok()) else { return };
+                let Ok(mem) = InMemoryRandomAccessStream::new() else { return };
+                let Ok(w) = DataWriter::CreateDataWriter(&mem) else { return };
+                let _ = w.WriteBytes(&bytes);
+                let _ = w.StoreAsync().and_then(|a| a.join());
+                let _ = w.DetachStream();
+                let _ = mem.Seek(0);
+                if let Ok(stream) = windows::core::Interface::cast(&mem) {
+                    drop(decode(&stream));
+                }
+            }
+            "cover" => {
+                self.cover = Default::default(); // as if the track changed: decode its cover again
+                drop(self.media());
+            }
+            "access" => drop(UserNotificationListener::Current().and_then(|l| l.GetAccessStatus())),
+            _ => drop(self.read()),
+        }
+    }
+
     /// The front window's app and title. Shell surfaces (the taskbar, WinRust's bars, this island) keep the last one.
     fn front(&mut self) -> (String, String) {
         let w = unsafe { GetForegroundWindow() };
@@ -255,16 +308,18 @@ const COVER: u32 = 160;
 
 /// The track's cover, decoded by Windows (players send JPEG or PNG) and scaled to `COVER` on its short side.
 fn cover(p: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Icon> {
-    use windows::{
-        Graphics::Imaging::{
-            BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode,
-        },
-        Storage::Streams::IRandomAccessStream,
-        core::Interface,
-    };
+    use windows::{Storage::Streams::IRandomAccessStream, core::Interface};
     let stream = p.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
     let stream: IRandomAccessStream = stream.cast().ok()?;
-    let dec = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
+    decode(&stream)
+}
+
+/// A picture in `stream` (JPEG, PNG…), decoded by Windows and scaled to `COVER` on its short side.
+fn decode(stream: &windows::Storage::Streams::IRandomAccessStream) -> Option<Icon> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode,
+    };
+    let dec = BitmapDecoder::CreateAsync(stream).ok()?.join().ok()?;
     let (w, h) = (dec.OrientedPixelWidth().ok()?, dec.OrientedPixelHeight().ok()?);
     if w == 0 || h == 0 {
         return None;

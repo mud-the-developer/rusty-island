@@ -578,3 +578,13 @@ pub fn now_playing() -> Option<island_core::Media> {
     desk::com();
     desk::Reader::new(std::ptr::null_mut()).read().media
 }
+
+/// Runs one part of the desktop reader `n` times on this thread, for the leak probe example.
+#[doc(hidden)]
+pub fn probe(part: &str, n: usize) {
+    desk::com();
+    let mut r = desk::Reader::new(std::ptr::null_mut());
+    for _ in 0..n {
+        r.probe(part);
+    }
+}
