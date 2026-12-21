@@ -239,6 +239,9 @@ impl App {
 
     /// Back above the other topmost bars: WinRust's menu bar raises itself when the front window changes.
     fn raise(&self) {
+        if pause::menu_open() {
+            return; // the menu stays above the notch while it is open
+        }
         unsafe {
             if !GetWindow(self.hwnd, GW_HWNDPREV).is_null() {
                 SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -264,6 +267,12 @@ impl App {
         let now = Instant::now();
         let dt = self.last_frame.map_or(16.0, |t| (now - t).as_secs_f32() * 1000.0).min(50.0);
         self.last_frame = Some(now);
+        if pause::hidden() {
+            // nobody sees it: stop until the notch is shown again (show_again draws it then)
+            ANIMATING.store(false, Relaxed);
+            self.last_frame = None;
+            return;
+        }
         let moving = self.island.frame(dt);
         self.present();
         if !moving {
@@ -414,12 +423,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 a.event(AppEvent::HoverChanged(false));
             }
         }),
+        WM_LBUTTONUP if pause::swallow_up() => Some(()),
         WM_LBUTTONUP => with(|a| {
             let now_ms = a.now();
             let e = a.island.click(lo(lp), hi(lp), now_ms);
             a.event(e);
         }),
         // the pause menu; the borrow is let go while it is open, as the menu runs its own message loop
+        WM_RBUTTONUP if pause::swallow_up() => Some(()),
         WM_RBUTTONUP => {
             let Some((lang, quiet)) = with(|a| (a.island.lang(), a.island.state.quiet(a.now()))) else { return 0 };
             match pause::menu(lang, quiet, &mut |lines, hover| with(|a| a.island.menu_frame(lines, hover)).flatten()) {
@@ -487,6 +498,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 a.present();
             }
             a.raise();
+            if pause::today_over() {
+                // "for today" ends at the local midnight, whatever the app's own clock says after a sleep
+                unsafe { KillTimer(hwnd, pause::QUIET_END) };
+                let now_ms = a.now();
+                a.event(AppEvent::SetQuiet { until: None, now_ms });
+            }
             static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if TICKS.fetch_add(1, Relaxed) % 120 == 119 {
                 toasts::watch(); // once a minute: follows a restarted shell

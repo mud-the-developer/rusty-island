@@ -427,10 +427,12 @@ fn card(pm: &mut Pixmap, fonts: &mut Fonts, v: &IslandView, (x, y, w, h): (f32, 
     chip_row(pm, fonts, v, left, right, y + 24.0 * s, &chip_text(v), accent, a);
 
     // row 2 and 3: what the island is about, then a detail line
+    // paused: the front window's title is never shown, not even in place of a missing artist
+    let window = if st.quiet_until.is_some() { String::new() } else { st.title.clone() };
     let (main, detail) = match &st.media {
         // the song on top, then who sings it (or the player's title when the track names no artist)
-        Some(m) if m.title.trim().is_empty() => (m.artist.clone(), st.title.clone()),
-        Some(m) => (m.title.clone(), if m.artist.trim().is_empty() { st.title.clone() } else { m.artist.clone() }),
+        Some(m) if m.title.trim().is_empty() => (m.artist.clone(), window),
+        Some(m) => (m.title.clone(), if m.artist.trim().is_empty() { window } else { m.artist.clone() }),
         // paused: no window title either
         None if st.quiet_until.is_some() => (String::new(), String::new()),
         None => (st.title.clone(), t(v.lang, Key::Nothing).to_string()),

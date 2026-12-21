@@ -320,10 +320,13 @@ fn decode(stream: &windows::Storage::Streams::IRandomAccessStream) -> Option<Ico
         BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode,
     };
     let dec = BitmapDecoder::CreateAsync(stream).ok()?.join().ok()?;
-    let (w, h) = (dec.OrientedPixelWidth().ok()?, dec.OrientedPixelHeight().ok()?);
+    // the transform scales the picture as stored, before any EXIF turn: scale the stored size, and take width and
+    // height the other way round for the result when the picture is turned a quarter
+    let (w, h) = (dec.PixelWidth().ok()?, dec.PixelHeight().ok()?);
     if w == 0 || h == 0 {
         return None;
     }
+    let turned = dec.OrientedPixelWidth().ok()? != w;
     let k = (COVER as f32 / w.min(h) as f32).min(1.0);
     let (sw, sh) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
     let t = BitmapTransform::new().ok()?;
@@ -342,7 +345,8 @@ fn decode(stream: &windows::Storage::Streams::IRandomAccessStream) -> Option<Ico
         .join()
         .ok()?;
     let px = data.DetachPixelData().ok()?;
-    (px.len() == (sw * sh * 4) as usize).then(|| Icon { w: sw, h: sh, rgba: px.to_vec().into() })
+    let (ow, oh) = if turned { (sh, sw) } else { (sw, sh) };
+    (px.len() == (ow * oh * 4) as usize).then(|| Icon { w: ow, h: oh, rgba: px.to_vec().into() })
 }
 
 /// Plays or pauses, or skips to the previous or next track, in the current media session.

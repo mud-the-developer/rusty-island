@@ -7,21 +7,25 @@ use island_core::{
     island::QUIET_FOREVER,
 };
 use island_draw::{MenuGlyph, MenuLine, Pixmap, menu_hit};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
     },
-    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        SystemInformation::{GetLocalTime, GetTickCount64},
+        Threading::GetCurrentThreadId,
+    },
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, VK_ESCAPE},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG,
-            PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-            WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
+            GetWindowThreadProcessId, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+            SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
         },
     },
 };
@@ -35,6 +39,34 @@ pub(super) const SHOW_AGAIN: u32 = WM_APP + 3;
 pub(super) const HOTKEY: i32 = 1;
 
 static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// The right-click menu is open: the notch must not raise itself over it.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// A click on the notch closed the menu: its button-up is not a click on the notch (until this tick count).
+static SWALLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The local day (yyyymmdd) a "for today" pause belongs to; 0 when the pause is not one.
+static TODAY: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn menu_open() -> bool {
+    MENU_OPEN.load(Relaxed)
+}
+
+/// True once for the button-up of the click that closed the menu.
+pub(super) fn swallow_up() -> bool {
+    let until = SWALLOW_UNTIL.swap(0, Relaxed);
+    until != 0 && unsafe { GetTickCount64() } <= until
+}
+
+fn local_day() -> u32 {
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    u32::from(t.wYear) * 10_000 + u32::from(t.wMonth) * 100 + u32::from(t.wDay)
+}
+
+/// A "for today" pause whose day is over (the clock passed midnight, also across sleep or a clock change): true once.
+pub(super) fn today_over() -> bool {
+    let day = TODAY.load(Relaxed);
+    day != 0 && local_day() != day && TODAY.swap(0, Relaxed) != 0
+}
 
 pub(super) fn hidden() -> bool {
     HIDDEN.load(Relaxed)
@@ -101,15 +133,16 @@ pub(super) type Render<'a> = dyn FnMut(&[MenuLine<'static>], Option<usize>) -> O
 
 /// The menu's own window class.
 const MENU_CLASS: &str = "rusty_island_menu";
-/// Set when the menu window loses the mouse capture (another window took it, or Alt+Tab): the menu closes.
-static CAPTURE_LOST: AtomicBool = AtomicBool::new(false);
-const ESC_CHECK: usize = 1;
+/// How often the open menu looks at the keyboard, the mouse buttons and the front window, ms.
+const WATCH: usize = 1;
 
 unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_CAPTURECHANGED {
-        CAPTURE_LOST.store(true, Relaxed);
-    }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Whether a mouse button is down now.
+fn button_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|&k| unsafe { GetAsyncKeyState(i32::from(k)) } < 0)
 }
 
 /// Copies `pm` (premultiplied RGBA) to the layered window `w` at `pos`.
@@ -150,8 +183,8 @@ fn put(w: HWND, pm: &Pixmap, pos: POINT) {
 }
 
 /// The right-click menu at the cursor, drawn in the island's own look by `render`. `quiet`: pop-ups are paused now.
-/// It takes the mouse but not the keyboard focus (the window in front stays in front); a click outside, Esc, or
-/// another window taking the mouse closes it.
+/// It takes neither the mouse nor the keyboard focus (the window in front stays in front); a click outside, Esc, or
+/// another window coming to the front closes it.
 pub(super) fn menu(lang: Lang, quiet: bool, render: &mut Render) -> Option<Pick> {
     let mut lines = Vec::new();
     if quiet {
@@ -212,16 +245,15 @@ pub(super) fn menu(lang: Lang, quiet: bool, render: &mut Render) -> Option<Pick>
         put(w, &pm, pos);
         drop(pm);
         ShowWindow(w, SW_SHOWNOACTIVATE);
-        CAPTURE_LOST.store(false, Relaxed);
-        SetCapture(w);
-        SetTimer(w, ESC_CHECK, 50, None);
+        // no mouse capture: a window that is not in front gets no clicks from outside itself, so the menu watches
+        // instead, and a click elsewhere still reaches what was clicked
+        SetTimer(w, WATCH, 30, None);
+        MENU_OPEN.store(true, Relaxed);
+        let front = GetForegroundWindow();
         let mut hover: Option<usize> = None;
         let mut picked = 0u32;
         let mut msg: MSG = std::mem::zeroed();
         loop {
-            if CAPTURE_LOST.load(Relaxed) {
-                break;
-            }
             let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
             if r == 0 {
                 PostQuitMessage(msg.wParam as i32); // the app is quitting: leave that to the main loop
@@ -255,25 +287,48 @@ pub(super) fn menu(lang: Lang, quiet: bool, render: &mut Render) -> Option<Pick>
                         continue;
                     }
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if !inside => break,
-                    WM_TIMER if msg.wParam == ESC_CHECK => {
-                        if GetAsyncKeyState(i32::from(VK_ESCAPE)) < 0 {
+                    WM_TIMER if msg.wParam == WATCH => {
+                        let mut c = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut c);
+                        let over = c.x >= pos.x && c.y >= pos.y && c.x < pos.x + pw && c.y < pos.y + ph;
+                        // Esc, a click anywhere else, or another window coming to the front (Alt+Tab) closes it
+                        let away = !over && button_down();
+                        if GetAsyncKeyState(i32::from(VK_ESCAPE)) < 0 || away || GetForegroundWindow() != front {
+                            // seen here before its message arrived: a click on the notch must still not count
+                            if away && GetWindowThreadProcessId(WindowFromPoint(c), std::ptr::null_mut()) == GetCurrentThreadId() {
+                                SWALLOW_UNTIL.store(GetTickCount64() + 2_000, Relaxed);
+                            }
                             break;
+                        }
+                        // the pointer left the menu: nothing stays lit
+                        if !over && hover.is_some() {
+                            hover = None;
+                            if let Some((pm, h, _)) = render(&lines, None) {
+                                hits = h;
+                                put(w, &pm, pos);
+                            }
                         }
                         continue;
                     }
                     _ => {}
                 }
+            } else if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                // a click on the notch (or another window of ours) closes the menu and is not a click on it: its
+                // button-up is let go too
+                SWALLOW_UNTIL.store(GetTickCount64() + 2_000, Relaxed);
+                break;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        KillTimer(w, ESC_CHECK);
-        if GetCapture() == w {
-            ReleaseCapture();
-        }
+        KillTimer(w, WATCH);
         DestroyWindow(w);
+        MENU_OPEN.store(false, Relaxed);
         picked
     };
+    if matches!(picked, 1..=4) {
+        TODAY.store(if picked == 3 { local_day() } else { 0 }, Relaxed);
+    }
     match picked {
         1 => Some(Pick::Quiet(None)),
         2 => Some(Pick::Quiet(Some(HOUR))),
