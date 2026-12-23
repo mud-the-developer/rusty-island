@@ -1,9 +1,9 @@
 diff --git a/MAC-STYLE.md b/MAC-STYLE.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b46d44a06c0af226c1660bed605a0cdf2299fe4
+index 0000000000000000000000000000000000000000..c1cc058ac34fae22e260834b8fe60bd83b5ecaa7
 --- /dev/null
 +++ b/MAC-STYLE.md
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,54 @@
 +# WinRust Mac style (fork)
 +
 +[Lemxy/WinRust](https://github.com/Lemxy/WinRust) v0.8.0에 macOS 느낌의 **Mac** 스타일을 직접 만들어 넣은 포크입니다.
@@ -43,14 +43,13 @@ index 0000000000000000000000000000000000000000..5b46d44a06c0af226c1660bed605a0cd
 +
 +1. 원본 WinRust를 설치합니다([원본 README](README.md) 참고).
 +2. 빌드 도구를 준비합니다: Rust (stable, MSVC), Visual Studio 2022 Build Tools와 Windows 11 SDK.
-+3. 이 포크를 받아 패치한 플러그인을 빌드하고 설치합니다. 설치할 때 UAC 창이 뜹니다.
++3. [rusty-island](https://github.com/mud-the-developer/rusty-island)를 받아 설치 스크립트를 실행합니다. 원본 WinRust를 받아
++   이 패치를 적용하고, 빌드해서 설치합니다. 설치할 때 UAC 창이 뜹니다.
 +
 +   ```powershell
-+   git clone -b mac-style https://github.com/mud-the-developer/WinRust.git
-+   cd WinRust
-+   cargo build --release
-+   powershell -File scripts\update-plugin.ps1 topbar
-+   powershell -File scripts\update-plugin.ps1 rust-explorer
++   git clone https://github.com/mud-the-developer/rusty-island.git
++   cd rusty-island
++   powershell -File integrations\winrust\install.ps1 -Dir C:\src\WinRust
 +   ```
 +
 +4. 바의 톱니바퀴를 누르고 **Theme → Mac**을 고릅니다.
